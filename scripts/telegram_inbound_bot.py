@@ -430,7 +430,7 @@ class TelegramBookBot:
             "inline_keyboard": [
                 [{"text": f"🎙️ Đọc Toàn Văn{seg_label}", "callback_data": f"art_trans_pod:{url_tok}"}],
                 [{"text": f"🎧 Podcast Đầy Đủ + Phản Biện{seg_label}", "callback_data": f"yt_pod_full:{url_tok}"}],
-                [{"text": f"🎙️ Podcast Phân Tích{seg_label}", "callback_data": f"yt_pod_deep:{url_tok}"}],
+                [{"text": f"🎙️ Audio tóm tắt{seg_label}", "callback_data": f"yt_pod_deep:{url_tok}"}],
                 [{"text": f"📝 Bản Dịch Chữ{seg_label}", "callback_data": f"art_trans:{url_tok}"}],
                 [{"text": "🔙 Chọn lại Chapter", "callback_data": f"yt_ch_list:{url_tok}"}],
             ]
@@ -1343,7 +1343,7 @@ class TelegramBookBot:
             "art_trans": "📝 Bản Dịch Chữ",
             "art_sum_pod": "🎙️ Podcast Tinh Gọn",
             "art_sum": "📝 Tóm tắt ngắn",
-            "yt_pod_deep": "🎙️ Podcast Phân Tích",
+            "yt_pod_deep": "🎙️ Audio tóm tắt",
             "yt_pod_full": "🎧 Podcast Đầy Đủ + Phản Biện",
         }
         job_types = {
@@ -1416,7 +1416,7 @@ class TelegramBookBot:
                     {"text": f"🎧 Podcast Đầy Đủ + Phản Biện{seg_desc}", "callback_data": f"yt_pod_full:{url_token}"},
                 ],
                 [
-                    {"text": f"🎙️ Podcast Phân Tích{seg_desc}", "callback_data": f"yt_pod_deep:{url_token}"},
+                    {"text": f"🎙️ Audio tóm tắt{seg_desc}", "callback_data": f"yt_pod_deep:{url_token}"},
                 ],
                 [
                     {"text": f"📝 Bản Dịch Chữ{seg_desc}", "callback_data": f"art_trans:{url_token}"},
@@ -1447,7 +1447,7 @@ class TelegramBookBot:
                 f"\n🎧 <b>Chọn định dạng bạn muốn tạo:</b>\n\n"
                 f"• 🎙️ <b>Đọc Toàn Văn:</b> Dịch và đọc trọn vẹn 100% phụ đề bằng giọng AI 48kHz.\n\n"
                 f"• 🎧 <b>Podcast Đầy Đủ + Phản Biện:</b> Đọc <b>trọn vẹn</b> nội dung gốc (tự đổi giọng nam/nữ theo từng người nói), cuối mỗi tập có thêm chương bình luận phản biện &amp; mở rộng. Video dài sẽ tự cắt thành nhiều tập.\n\n"
-                f"• 🎙️ <b>Podcast Phân Tích:</b> AI chắt lọc luận điểm cốt lõi và đúc kết thành buổi đàm thoại podcast lôi cuốn.\n\n"
+                f"• 🎙️ <b>Audio tóm tắt:</b> AI chắt lọc luận điểm cốt lõi và đúc kết thành buổi đàm thoại podcast lôi cuốn.\n\n"
                 f"• 📝 <b>Bản Dịch Chữ:</b> Chỉ dịch phụ đề sang tiếng Việt (văn bản)."
             )
             if not seg_desc:
@@ -1570,7 +1570,7 @@ class TelegramBookBot:
                     f"⏳ <i>Đã đưa vào hàng đợi render...</i>",
                     reply_markup={"inline_keyboard": []},
                 )
-                self.job_queue.put({"type": "article_yt_podcast_render", "cast_token": token})
+                self.job_queue.put({"type": "article_yt_podcast_render", "cast_token": token, "chat_id": chat_id})
                 return
 
             # cast_v: mở danh sách giọng thay thế cho một vai
@@ -1649,7 +1649,7 @@ class TelegramBookBot:
                 "art_trans": ("article_translate", "📝 Bản Dịch Chữ"),
                 "art_sum_pod": ("article_summarize_audio", "🎙️ Podcast Tinh Gọn"),
                 "art_sum": ("article_summarize", "📝 Tóm tắt ngắn"),
-                "yt_pod_deep": ("article_yt_podcast_deep", "🎙️ Podcast Phân Tích"),
+                "yt_pod_deep": ("article_yt_podcast_deep", "🎙️ Audio tóm tắt"),
                 "yt_pod_full": ("article_yt_podcast_full", "🎧 Podcast Đầy Đủ + Phản Biện"),
             }
             if action_code in article_action_map:
@@ -3751,7 +3751,7 @@ class TelegramBookBot:
 
     def process_job(self, job: dict[str, Any]) -> None:
         job_type = job.get("type", "summarize_book")
-        chat_id = job["chat_id"]
+        chat_id = job.get("chat_id")
         thread_id = job.get("thread_id")
         msg_id = job.get("msg_id")
         sender_name = job.get("sender_name", "Bạn đọc")
@@ -4628,7 +4628,7 @@ class TelegramBookBot:
         # Chỉ hỏi xác nhận khi thực sự có nhiều người nói
         if not plan.is_multi:
             upd(4, "Chỉ có một người nói — bỏ qua bước chọn giọng, bắt đầu render...")
-            self.job_queue.put({"type": "article_yt_podcast_render", "cast_token": token})
+            self.job_queue.put({"type": "article_yt_podcast_render", "cast_token": token, "chat_id": chat_id})
             return
 
         if status_msg_id:
@@ -5046,7 +5046,7 @@ class TelegramBookBot:
             podcast_speed = float(self.settings.get("podcast_speed", 1.15))
             engine_label = "ZeroTTS" if engine_code == "zerotts" else ("VieNeu" if engine_code == "vieneu" else "Vbee")
             source_icon = "🧠🎙️" if is_yt_podcast_deep else ("📺" if is_yt else "🌐")
-            audio_type = "Podcast Phân Tích (AI đúc kết)" if is_yt_podcast_deep else ("Bản Đọc" if is_yt else "Bản Đọc Nguyên Văn")
+            audio_type = "Audio tóm tắt (AI đúc kết)" if is_yt_podcast_deep else ("Bản Đọc" if is_yt else "Bản Đọc Nguyên Văn")
             # Đánh giá file audio có dài không (>3MB tương đương ~3-5 phút, hoặc là podcast deep)
             is_long = is_yt_podcast_deep or (audio_path.stat().st_size > 3 * 1024 * 1024)
             type_tag = "#podcast" if is_long else "#audio"
