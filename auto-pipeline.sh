@@ -24,6 +24,8 @@ ORIGINALS="$OUTPUT/originals"
 PROCESSING="$PROJECT_DIR/processing"
 LOGS="$PROJECT_DIR/logs"
 COVERS="$PROJECT_DIR/covers"
+JOB_DB="$LOGS/telegram_jobs.sqlite3"
+LOCK_HELPER="$PROJECT_DIR/scripts/processing_lock.py"
 
 LOG_FILE="$LOGS/$(date +%Y-%m-%d).md"
 
@@ -77,6 +79,51 @@ if [[ ! -x "$SUMMARIZE" ]]; then
 fi
 
 mkdir -p "$INBOX" "$OUTPUT" "$ORIGINALS" "$PROCESSING" "$LOGS"
+
+# Bot và pipeline dùng chung một lease SQLite cho phần xử lý tốn tài nguyên.
+# Chạy dry-run không cần giữ lock vì không thực thi pipeline.
+if ! $DRY_RUN; then
+    LOCK_READY="$LOGS/.pipeline-lock-ready.$$"
+    "$VENV_BIN/python" "$LOCK_HELPER" \
+        --db "$JOB_DB" \
+        --name "ebook-processing" \
+        --ready-file "$LOCK_READY" &
+    LOCK_PID=$!
+    cleanup_processing_lock() {
+        kill "$LOCK_PID" 2>/dev/null || true
+        wait "$LOCK_PID" 2>/dev/null || true
+        rm -f "$LOCK_READY"
+    }
+    trap cleanup_processing_lock EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    lock_ready=false
+    for _ in {1..50}; do
+        if [[ -f "$LOCK_READY" ]]; then
+            lock_ready=true
+            break
+        fi
+        if ! kill -0 "$LOCK_PID" 2>/dev/null; then
+            if wait "$LOCK_PID"; then
+                lock_rc=0
+            else
+                lock_rc=$?
+            fi
+            if [[ "$lock_rc" -eq 2 ]]; then
+                echo "⏭️ Processing lock đang bận; pipeline sẽ thoát sạch."
+                exit 0
+            fi
+            echo "❌ Không khởi tạo được processing lock (mã $lock_rc)." >&2
+            exit "$lock_rc"
+        fi
+        sleep 0.1
+    done
+    if ! $lock_ready; then
+        echo "❌ Timeout khi chờ processing lock." >&2
+        exit 1
+    fi
+fi
 
 # ── Thu thập file đầu vào ───────────────────────────────────────────────────
 if [[ ${#SPECIFIC_FILES[@]} -gt 0 ]]; then

@@ -17,9 +17,10 @@ Nhiệm vụ cốt lõi:
 from __future__ import annotations
 
 import datetime
+import hashlib
+import html
 import json
 import os
-import queue
 import re
 import shutil
 import subprocess
@@ -28,6 +29,7 @@ import threading
 import time
 import urllib.parse
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -85,6 +87,16 @@ from ebook_translator.core.tts import (
     ensure_under_telegram_limit,
     estimate_duration_sec,
 )
+from ebook_translator.job_store import (
+    DeliveryState,
+    InvalidJobStateError,
+    JobNotFoundError,
+    JobStatus,
+    LockNotAvailableError,
+    RenewableLockGuard,
+    SQLiteJobStore,
+    SQLiteResourceLock,
+)
 from send_weekly_recommendations import build_recommendations_keyboard
 
 ENV_PATH = PROJECT_DIR / ".env"
@@ -107,6 +119,11 @@ PENDING_FILES_PATH = LOGS_DIR / ".pending_files.json"
 PENDING_REELS_PATH = LOGS_DIR / ".pending_reels.json"
 PENDING_URLS_PATH = LOGS_DIR / ".pending_urls.json"
 PENDING_CASTS_PATH = LOGS_DIR / ".pending_casts.json"
+JOB_DB_PATH = LOGS_DIR / "telegram_jobs.sqlite3"
+TELEGRAM_OFFSET_PATH = LOGS_DIR / ".telegram_offset"
+PROCESSING_LOCK_NAME = "ebook-processing"
+BOT_LOCK_NAME = "telegram-inbound-bot"
+PROCESSING_LEASE_SECONDS = 24 * 60 * 60
 
 TELEGRAM_API_BASE = "https://api.telegram.org"
 
@@ -224,9 +241,11 @@ class TelegramBookBot:
         self.api_url = f"{TELEGRAM_API_BASE}/bot{self.token}"
         self.file_api_url = f"{TELEGRAM_API_BASE}/file/bot{self.token}"
 
-        self.job_queue: queue.Queue[dict[str, Any]] = queue.Queue()
         self.running = True
-        self.offset = 0
+
+        # SQLite là nguồn sự thật cho hàng đợi; offset chỉ được tiến sau khi
+        # update đã được xử lý thành công và có thể phục hồi sau restart.
+        self.offset = self._load_telegram_offset()
 
         # Cài đặt cấu hình bot (lưu file json để duy trì sau khởi động lại)
         self.settings: dict[str, Any] = self._load_settings()
@@ -241,9 +260,124 @@ class TelegramBookBot:
         self.bot_processed_files: dict[str, float] = {}
         self.sent_files: dict[str, float] = self._load_sent_files()
 
-        # Đảm bảo các thư mục cần thiết tồn tại
+        # Đảm bảo các thư mục cần thiết tồn tại trước khi mở SQLite.
         for d in (INBOX_DIR, OUTPUT_DIR, ORIGINALS_DIR, PROCESSING_DIR, LOGS_DIR, COVERS_DIR, ARTICLES_DIR):
             d.mkdir(parents=True, exist_ok=True)
+
+        self.job_store = SQLiteJobStore(JOB_DB_PATH, recover_interrupted=False)
+        self.instance_lock = SQLiteResourceLock(
+            JOB_DB_PATH,
+            BOT_LOCK_NAME,
+            lease_seconds=120,
+        )
+        self.worker_id = f"telegram:{os.getpid()}:{uuid.uuid4().hex[:10]}"
+        self._current_update_id: int | None = None
+        self._current_callback_query_id: str | None = None
+        self._job_context = threading.local()
+
+    def _load_telegram_offset(self) -> int:
+        try:
+            value = TELEGRAM_OFFSET_PATH.read_text(encoding="utf-8").strip()
+            return max(0, int(value))
+        except (OSError, ValueError):
+            return 0
+
+    def _save_telegram_offset(self, offset: int) -> None:
+        tmp_path = TELEGRAM_OFFSET_PATH.with_name(f"{TELEGRAM_OFFSET_PATH.name}.tmp")
+        try:
+            TELEGRAM_OFFSET_PATH.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path.write_text(str(max(0, offset)), encoding="utf-8")
+            os.replace(tmp_path, TELEGRAM_OFFSET_PATH)
+        except OSError as exc:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise RuntimeError(f"Không lưu được offset {offset}; polling phải dừng an toàn") from exc
+
+    @contextmanager
+    def _durable_job_context(self, stored_job: Any):
+        """Make only artifact sends aware of the currently running durable job."""
+
+        context = getattr(self, "_job_context", None)
+        if context is None:
+            context = threading.local()
+            self._job_context = context
+        previous = getattr(context, "job", None)
+        context.job = (stored_job.id, stored_job.claim_token)
+        try:
+            yield
+        finally:
+            if previous is None:
+                context.__dict__.pop("job", None)
+            else:
+                context.job = previous
+
+    def _active_durable_job(self) -> tuple[str, str | None] | None:
+        context = getattr(self, "_job_context", None)
+        reference = getattr(context, "job", None) if context is not None else None
+        if not reference:
+            return None
+        job_id, claim_token = reference
+        job = self.job_store.get(job_id)
+        if not job or job.status is not JobStatus.RUNNING:
+            return None
+        if claim_token is not None and job.claim_token != claim_token:
+            return None
+        return job_id, claim_token
+
+    def _set_active_delivery_state(self, state: DeliveryState) -> tuple[str, str | None] | None:
+        reference = self._active_durable_job()
+        if reference is not None:
+            self.job_store.set_delivery_state(
+                reference[0], state, claim_token=reference[1]
+            )
+        return reference
+
+    def _finish_active_delivery(
+        self,
+        reference: tuple[str, str | None] | None,
+        state: DeliveryState,
+    ) -> None:
+        if reference is not None:
+            self.job_store.set_delivery_state(
+                reference[0], state, claim_token=reference[1]
+            )
+
+    def _enqueue_job(
+        self,
+        payload: dict[str, Any],
+        *,
+        action: str | None = None,
+        source_key: str | None = None,
+    ) -> Any:
+        """Durably enqueue a Telegram job before any acceptance acknowledgement."""
+
+        job_type = payload.get("type")
+        chat_id = payload.get("chat_id")
+        if not job_type:
+            raise ValueError("queued job is missing type")
+        if chat_id is None:
+            raise ValueError(f"queued job {job_type} is missing chat_id")
+
+        action_code = action or payload.get("action") or job_type
+        if source_key is None:
+            message_id = payload.get("msg_id")
+            if self._current_callback_query_id:
+                source_key = f"telegram:callback:{self._current_callback_query_id}:{action_code}"
+            elif self._current_update_id is not None:
+                source_key = (
+                    f"telegram:update:{self._current_update_id}:message:{message_id or 'none'}:"
+                    f"{action_code}"
+                )
+            elif message_id is not None:
+                source_key = f"telegram:message:{chat_id}:{message_id}:{action_code}"
+            else:
+                identity = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
+                digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24]
+                source_key = f"telegram:internal:{job_type}:{digest}:{action_code}"
+
+        return self.job_store.enqueue(job_type, payload, source_key=source_key)
 
     # ── 1. Quản lý cài đặt & Cấu hình ──
     def _load_settings(self) -> dict[str, Any]:
@@ -649,9 +783,11 @@ class TelegramBookBot:
         if thread_id:
             data["message_thread_id"] = thread_id
 
+        delivery_reference = None
         try:
             with open(file_path, "rb") as f:
                 files = {"document": (file_path.name, f)}
+                delivery_reference = self._set_active_delivery_state(DeliveryState.SENDING)
                 r = requests.post(
                     f"{self.api_url}/sendDocument",
                     data=data,
@@ -659,8 +795,17 @@ class TelegramBookBot:
                     timeout=180,
                 )
             res = r.json()
-            return bool(res.get("ok"))
+            if res.get("ok"):
+                self._finish_active_delivery(delivery_reference, DeliveryState.DELIVERED)
+                return True
+            self._finish_active_delivery(delivery_reference, DeliveryState.FAILED)
+            return False
         except Exception as e:
+            if delivery_reference is not None:
+                try:
+                    self._finish_active_delivery(delivery_reference, DeliveryState.UNKNOWN)
+                except Exception as state_error:
+                    print(f"[Telegram] Không ghi được UNKNOWN delivery: {state_error}", file=sys.stderr)
             print(f"[Telegram] Lỗi sendDocument: {e}", file=sys.stderr)
             return False
 
@@ -690,9 +835,11 @@ class TelegramBookBot:
         if thread_id and str(thread_id).isdigit() and int(thread_id) > 0:
             data["message_thread_id"] = int(thread_id)
 
+        delivery_reference = None
         try:
             with open(file_path, "rb") as f:
                 files = {"video": (file_path.name, f, "video/mp4")}
+                delivery_reference = self._set_active_delivery_state(DeliveryState.SENDING)
                 r = requests.post(
                     f"{self.api_url}/sendVideo",
                     data=data,
@@ -702,8 +849,16 @@ class TelegramBookBot:
             res = r.json()
             if not res.get("ok"):
                 print(f"[Telegram] Lỗi sendVideo: {res}", file=sys.stderr)
-            return bool(res.get("ok"))
+                self._finish_active_delivery(delivery_reference, DeliveryState.FAILED)
+                return False
+            self._finish_active_delivery(delivery_reference, DeliveryState.DELIVERED)
+            return True
         except Exception as e:
+            if delivery_reference is not None:
+                try:
+                    self._finish_active_delivery(delivery_reference, DeliveryState.UNKNOWN)
+                except Exception as state_error:
+                    print(f"[Telegram] Không ghi được UNKNOWN delivery: {state_error}", file=sys.stderr)
             print(f"[Telegram] Ngoại lệ sendVideo: {e}", file=sys.stderr)
             return False
 
@@ -874,6 +1029,7 @@ class TelegramBookBot:
             if cand.exists():
                 thumb = cand
 
+        delivery_reference = None
         try:
             with open(upload_path, "rb") as f:
                 files: dict[str, Any] = {"audio": (file_path.name, f, "audio/mpeg")}
@@ -886,6 +1042,7 @@ class TelegramBookBot:
                         pass
 
                 try:
+                    delivery_reference = self._set_active_delivery_state(DeliveryState.SENDING)
                     resp = requests.post(url, data=data, files=files, timeout=240)
                     res_data = resp.json()
                     if not res_data.get("ok"):
@@ -909,6 +1066,7 @@ class TelegramBookBot:
                                         retry_resp = requests.post(url, data=data, files=retry_files, timeout=240)
                                     retry_data = retry_resp.json()
                                     if retry_data.get("ok"):
+                                        self._finish_active_delivery(delivery_reference, DeliveryState.DELIVERED)
                                         return retry_data
                                     res_data = retry_data
                         if res_data.get("error_code") == 413 or "Too Large" in str(res_data.get("description", "")):
@@ -919,11 +1077,19 @@ class TelegramBookBot:
                                 reply_to_message_id=reply_to_message_id,
                                 title=title,
                             )
+                        self._finish_active_delivery(delivery_reference, DeliveryState.FAILED)
+                    else:
+                        self._finish_active_delivery(delivery_reference, DeliveryState.DELIVERED)
                     return res_data
                 finally:
                     if thumb_file:
                         thumb_file.close()
         except Exception as e:
+            if delivery_reference is not None:
+                try:
+                    self._finish_active_delivery(delivery_reference, DeliveryState.UNKNOWN)
+                except Exception as state_error:
+                    print(f"[Telegram] Không ghi được UNKNOWN delivery: {state_error}", file=sys.stderr)
             print(f"[Telegram] Ngoại lệ sendAudio: {e}", file=sys.stderr)
             return None
 
@@ -1106,9 +1272,7 @@ class TelegramBookBot:
                 f"🎯 <b>Tác vụ tự động:</b> {desc}\n"
                 f"⏳ Đang tải file về máy và đưa vào hàng đợi xử lý..."
             )
-            self.send_message(chat_id, ack_msg, reply_to_message_id=msg_id, thread_id=thread_id)
-
-            self.job_queue.put({
+            self._enqueue_job({
                 "type": job_types.get(chosen_action, f"{chosen_action}_book"),
                 "action": chosen_action,
                 "file_id": file_id,
@@ -1118,6 +1282,7 @@ class TelegramBookBot:
                 "msg_id": msg_id,
                 "sender_name": sender_name,
             })
+            self.send_message(chat_id, ack_msg, reply_to_message_id=msg_id, thread_id=thread_id)
             return
 
         file_token = uuid.uuid4().hex[:8]
@@ -1364,8 +1529,7 @@ class TelegramBookBot:
                 f"🎯 <b>Tác vụ tự động:</b> {desc}{seg_desc}\n"
                 f"⏳ Đang {'trích xuất phụ đề' if is_yt else 'tải nội dung bài viết'} và đưa vào hàng đợi xử lý..."
             )
-            self.send_message(chat_id, ack_msg, reply_to_message_id=msg_id, thread_id=thread_id)
-            self.job_queue.put({
+            self._enqueue_job({
                 "type": job_types[chosen_action],
                 "action": chosen_action,
                 "url": url,
@@ -1378,6 +1542,7 @@ class TelegramBookBot:
                 "chapter": yt_chapter,
                 "skip_sponsors": False if keep_ads else None,
             })
+            self.send_message(chat_id, ack_msg, reply_to_message_id=msg_id, thread_id=thread_id)
             return
 
         # Nếu chỉ dán link trống: Tạo token và hiển thị menu tương tác 1-chạm
@@ -1512,14 +1677,7 @@ class TelegramBookBot:
                 self.answer_callback_query(query_id, text="⚠️ Yêu cầu đã hết hạn. Vui lòng tạo Podcast mới!", show_alert=True)
                 return
 
-            self.answer_callback_query(query_id, text="🎬 Đã nhận yêu cầu! Đang tạo Video Reel...")
-            self.edit_message_text(
-                chat_id,
-                msg_id,
-                f"🎬 <b>{info.get('title', '')}</b>\n⏳ Đang tạo Video Reel 9:16 (bìa sách + phụ đề đồng bộ)... Vui lòng đợi 30–60 giây.",
-                reply_markup={"inline_keyboard": []},
-            )
-            self.job_queue.put({
+            self._enqueue_job({
                 "type": "make_reel_video",
                 "chat_id": info.get("chat_id", chat_id),
                 "thread_id": info.get("thread_id", thread_id),
@@ -1527,7 +1685,14 @@ class TelegramBookBot:
                 "mp3_path": info.get("mp3_path"),
                 "script_path": info.get("script_path"),
                 "title": info.get("title"),
-            })
+            }, action="make_reel", source_key=f"telegram:callback:{query_id}:make_reel")
+            self.answer_callback_query(query_id, text="🎬 Đã nhận yêu cầu! Đang tạo Video Reel...")
+            self.edit_message_text(
+                chat_id,
+                msg_id,
+                f"🎬 <b>{info.get('title', '')}</b>\n⏳ Đang tạo Video Reel 9:16 (bìa sách + phụ đề đồng bộ)... Vui lòng đợi 30–60 giây.",
+                reply_markup={"inline_keyboard": []},
+            )
             self.pending_reels.pop(reel_token, None)
             self._save_pending_reels()
             return
@@ -1560,9 +1725,20 @@ class TelegramBookBot:
                 return
 
             if action_code == "cast_go":
-                self.answer_callback_query(query_id, text="▶️ Bắt đầu render!")
                 cast["status_msg_id"] = msg_id
                 self._save_pending_casts()
+                self._enqueue_job(
+                    {
+                        "type": "article_yt_podcast_render",
+                        "cast_token": token,
+                        "chat_id": cast.get("chat_id", chat_id),
+                        "thread_id": cast.get("thread_id", thread_id),
+                        "msg_id": cast.get("msg_id", msg_id),
+                    },
+                    action="cast_go",
+                    source_key=f"telegram:callback:{query_id}:cast_go:{token}",
+                )
+                self.answer_callback_query(query_id, text="▶️ Bắt đầu render!")
                 self.edit_message_text(
                     chat_id, msg_id,
                     f"🎧 <b>{cast['title_vi']}</b>\n"
@@ -1570,7 +1746,6 @@ class TelegramBookBot:
                     f"⏳ <i>Đã đưa vào hàng đợi render...</i>",
                     reply_markup={"inline_keyboard": []},
                 )
-                self.job_queue.put({"type": "article_yt_podcast_render", "cast_token": token})
                 return
 
             # cast_v: mở danh sách giọng thay thế cho một vai
@@ -1665,7 +1840,6 @@ class TelegramBookBot:
                     )
                     return
 
-                self.answer_callback_query(query_id, text=f"✅ Đã nhận: {action_desc}!")
                 target_url = info["url"]
                 seg_info = ""
                 if info.get("chapter"):
@@ -1681,8 +1855,7 @@ class TelegramBookBot:
                     f"✅ <b>Đã chọn:</b> {action_desc}\n"
                     f"⏳ Đang tải nội dung và đưa vào hàng đợi xử lý..."
                 )
-                self.edit_message_text(chat_id, msg_id, updated_text, reply_markup={"inline_keyboard": []})
-                self.job_queue.put({
+                self._enqueue_job({
                     "type": job_type,
                     "action": action_code,
                     "url": target_url,
@@ -1694,7 +1867,9 @@ class TelegramBookBot:
                     "end_time": info.get("end_time"),
                     "chapter": info.get("chapter"),
                     "chapter_title": info.get("chapter_title"),
-                })
+                }, action=action_code, source_key=f"telegram:callback:{query_id}:{action_code}:{token}")
+                self.answer_callback_query(query_id, text=f"✅ Đã nhận: {action_desc}!")
+                self.edit_message_text(chat_id, msg_id, updated_text, reply_markup={"inline_keyboard": []})
                 return
 
             # Xử lý xem danh sách chapters của video YouTube
@@ -1885,9 +2060,6 @@ class TelegramBookBot:
                     )
                     return
 
-                # Phản hồi toast ngay lập tức trên giao diện Telegram
-                self.answer_callback_query(query_id, text=f"✅ Đã nhận: {action_desc}!")
-
                 file_name = info["file_name"]
 
                 # Cập nhật tin nhắn để xóa các nút bấm và xác nhận tác vụ
@@ -1896,14 +2068,7 @@ class TelegramBookBot:
                     f"✅ <b>Đã chọn:</b> {action_desc}\n"
                     f"⏳ Đang tải file về máy và đưa vào hàng đợi xử lý..."
                 )
-                self.edit_message_text(
-                    chat_id,
-                    msg_id,
-                    updated_text,
-                    reply_markup={"inline_keyboard": []},
-                )
-
-                self.job_queue.put({
+                self._enqueue_job({
                     "type": job_type,
                     "action": action_code,
                     "file_id": info.get("file_id"),
@@ -1912,7 +2077,16 @@ class TelegramBookBot:
                     "thread_id": info.get("thread_id", thread_id),
                     "msg_id": info.get("msg_id", msg_id),
                     "sender_name": info.get("sender_name", "Bạn đọc"),
-                })
+                }, action=action_code, source_key=f"telegram:callback:{query_id}:{action_code}:{token}")
+
+                # Chỉ xác nhận sau khi bản ghi SQLite đã bền vững.
+                self.answer_callback_query(query_id, text=f"✅ Đã nhận: {action_desc}!")
+                self.edit_message_text(
+                    chat_id,
+                    msg_id,
+                    updated_text,
+                    reply_markup={"inline_keyboard": []},
+                )
 
                 # Xóa token khỏi bộ nhớ tạm và đồng bộ file
                 self.pending_files.pop(token, None)
@@ -2354,13 +2528,7 @@ class TelegramBookBot:
                         "both": "both",
                         "preview": "preview_book",
                     }
-                    self.send_message(
-                        chat_id,
-                        f"🎯 Đã nhận yêu cầu <b>{action_descs[chosen]}</b> cho sách: <code>{file_name}</code>!\n⏳ Đang đưa vào hàng đợi...",
-                        reply_to_message_id=msg_id,
-                        thread_id=thread_id,
-                    )
-                    self.job_queue.put({
+                    self._enqueue_job({
                         "type": job_types.get(chosen, f"{chosen}_book"),
                         "action": chosen,
                         "file_id": doc["file_id"],
@@ -2370,6 +2538,12 @@ class TelegramBookBot:
                         "msg_id": msg_id,
                         "sender_name": sender_name,
                     })
+                    self.send_message(
+                        chat_id,
+                        f"🎯 Đã nhận yêu cầu <b>{action_descs[chosen]}</b> cho sách: <code>{file_name}</code>!\n⏳ Đang đưa vào hàng đợi...",
+                        reply_to_message_id=msg_id,
+                        thread_id=thread_id,
+                    )
                     return
 
             # 2. Reply vào tin nhắn chứa liên kết YouTube hoặc bài viết
@@ -2402,6 +2576,12 @@ class TelegramBookBot:
                 "translate": "Tự động Dịch toàn văn",
                 "both": "Tự động Cả hai",
             }.get(active_mode, active_mode)
+            admin_job_help = ""
+            if self.is_authorized(from_user, chat):
+                admin_job_help = (
+                    "\n🔐 <b>Admin queue:</b> <code>/jobs</code>, <code>/job &lt;id&gt;</code>, "
+                    "<code>/retry &lt;id&gt;</code>, <code>/cancel &lt;id&gt;</code>"
+                )
 
             menu_text = (
                 "📚 <b>TRỢ LÝ DỊCH THUẬT, TÓM TẮT & PODCAST SÁCH AI</b>\n"
@@ -2435,7 +2615,8 @@ class TelegramBookBot:
                 "• <code>/ask &lt;câu hỏi&gt;</code> — Reply file sách và hỏi đáp phản biện với nội dung.\n"
                 "• <code>/mode</code> — Cài đặt chế độ xử lý mặc định khi nhận file.\n"
                 "• <code>/model</code> — Chọn mô hình AI (Gemini / DeepSeek).\n"
-                "• <code>/status</code> — Kiểm tra hàng đợi và trạng thái máy Mac.\n\n"
+                "• <code>/status</code> — Kiểm tra hàng đợi và trạng thái máy Mac."
+                f"{admin_job_help}\n\n"
                 "━━━━━━━━━━━━━━━━━━━━\n"
                 f"⚙️ Chế độ: <b>{mode_name}</b> | Host: <b>{reader_name}</b> (⚡ {podcast_speed}x) | Model: <code>{active_model}</code>\n"
                 f"📢 Nhóm đồng bộ: <code>{self.default_chat_id}</code> (topic {self.default_topic_id})"
@@ -2654,9 +2835,124 @@ class TelegramBookBot:
                 )
             return
 
+        # ── Admin job queue ──
+        elif cmd == "/jobs":
+            if not self.is_authorized(from_user, chat):
+                self.send_message(chat_id, "🔒 Bạn chưa có quyền dùng bot.", thread_id=thread_id)
+                return
+            counts = self.job_store.count_by_status()
+            summary = " ".join(
+                f"{status.value}:{counts.get(status, 0)}"
+                for status in (JobStatus.QUEUED, JobStatus.RUNNING, JobStatus.RETRY, JobStatus.FAILED, JobStatus.NEEDS_REVIEW)
+                if counts.get(status, 0)
+            ) or "trống"
+            lines = [f"🧰 <b>Jobs</b>: {summary}"]
+            for job in self.job_store.list_jobs(limit=10):
+                lines.append(f"<code>{job.id[:10]}</code> · {job.status.value} · {html.escape(job.job_type)}")
+            self.send_message(chat_id, "\n".join(lines), reply_to_message_id=msg_id, thread_id=thread_id)
+            return
+
+        elif cmd == "/job":
+            if not self.is_authorized(from_user, chat):
+                self.send_message(chat_id, "🔒 Bạn chưa có quyền dùng bot.", thread_id=thread_id)
+                return
+            job = self.job_store.get_by_id_prefix(arg)
+            if not job:
+                self.send_message(chat_id, "❓ Không tìm thấy job hoặc ID chưa đủ rõ.", thread_id=thread_id)
+                return
+            error = f"\n⚠️ {html.escape(job.last_error)}" if job.last_error else ""
+            self.send_message(
+                chat_id,
+                f"🧰 <code>{job.id[:10]}</code> · <b>{html.escape(job.job_type)}</b>\n"
+                f"Trạng thái: <b>{job.status.value}</b> · lần thử {job.attempts}/{job.max_attempts}"
+                f"\nDelivery: <b>{job.delivery_state.value}</b>"
+                f"{error}",
+                reply_to_message_id=msg_id,
+                thread_id=thread_id,
+            )
+            return
+
+        elif cmd == "/review":
+            if not self.is_authorized(from_user, chat):
+                self.send_message(chat_id, "🔒 Bạn chưa có quyền dùng bot.", thread_id=thread_id)
+                return
+            parts = arg.split()
+            if not parts:
+                self.send_message(
+                    chat_id,
+                    "💡 Dùng: <code>/review &lt;job-id&gt; [pending|delivered|failed]</code>",
+                    thread_id=thread_id,
+                )
+                return
+            job = self.job_store.get_by_id_prefix(parts[0])
+            if not job:
+                self.send_message(chat_id, "❓ Không tìm thấy job hoặc ID chưa đủ rõ.", thread_id=thread_id)
+                return
+            requested = parts[1].lower() if len(parts) > 1 else DeliveryState.PENDING.value
+            try:
+                reviewed = self.job_store.review_delivery(job.id, requested)
+                self.send_message(
+                    chat_id,
+                    f"✅ Đã xác nhận delivery <code>{reviewed.id[:10]}</code> là <b>{reviewed.delivery_state.value}</b>. Có thể /retry nếu cần.",
+                    reply_to_message_id=msg_id,
+                    thread_id=thread_id,
+                )
+            except (InvalidJobStateError, JobNotFoundError, ValueError) as exc:
+                self.send_message(chat_id, f"⛔ Không review được: {html.escape(str(exc))}", thread_id=thread_id)
+            return
+
+        elif cmd == "/retry":
+            if not self.is_authorized(from_user, chat):
+                self.send_message(chat_id, "🔒 Bạn chưa có quyền dùng bot.", thread_id=thread_id)
+                return
+            job = self.job_store.get_by_id_prefix(arg)
+            if not job:
+                self.send_message(chat_id, "❓ Không tìm thấy job hoặc ID chưa đủ rõ.", thread_id=thread_id)
+                return
+            try:
+                if job.status is JobStatus.NEEDS_REVIEW:
+                    retried = self.job_store.requeue(job.id)
+                elif job.status is JobStatus.FAILED:
+                    retried = self.job_store.retry_failed(job.id)
+                else:
+                    raise InvalidJobStateError("chỉ retry job needs_review hoặc lỗi transient")
+                self.send_message(
+                    chat_id,
+                    f"🔁 Đã xếp lại <code>{retried.id[:10]}</code> ({retried.status.value}).",
+                    reply_to_message_id=msg_id,
+                    thread_id=thread_id,
+                )
+            except (InvalidJobStateError, JobNotFoundError, ValueError) as exc:
+                self.send_message(chat_id, f"⛔ Không retry được: {html.escape(str(exc))}", thread_id=thread_id)
+            return
+
+        elif cmd == "/cancel":
+            if not self.is_authorized(from_user, chat):
+                self.send_message(chat_id, "🔒 Bạn chưa có quyền dùng bot.", thread_id=thread_id)
+                return
+            job = self.job_store.get_by_id_prefix(arg)
+            if not job:
+                self.send_message(chat_id, "❓ Không tìm thấy job hoặc ID chưa đủ rõ.", thread_id=thread_id)
+                return
+            try:
+                canceled = self.job_store.cancel(job.id, reason=f"admin {from_user.get('id')}")
+                self.send_message(
+                    chat_id,
+                    f"🛑 Đã hủy <code>{canceled.id[:10]}</code>.",
+                    reply_to_message_id=msg_id,
+                    thread_id=thread_id,
+                )
+            except (InvalidJobStateError, JobNotFoundError) as exc:
+                self.send_message(chat_id, f"⛔ Không hủy được: {html.escape(str(exc))}", thread_id=thread_id)
+            return
+
         # ── /status ──
         elif cmd == "/status":
-            q_size = self.job_queue.qsize()
+            counts = self.job_store.count_by_status()
+            q_size = sum(
+                counts.get(status, 0)
+                for status in (JobStatus.QUEUED, JobStatus.RETRY)
+            )
             active_model = self.settings.get("model", "gemini-3.7-flash")
             active_mode = self.settings.get("default_mode", "ask")
             curr_engine = self.settings.get("engine", "zerotts")
@@ -2882,13 +3178,7 @@ class TelegramBookBot:
                 curr_engine = self.settings.get("engine", "zerotts")
                 voice_code = self.settings.get("voice")
                 reader_name = get_reader_name(voice_code, engine=curr_engine)
-                self.send_message(
-                    chat_id,
-                    f"{icon} Đã nhận yêu cầu tạo <b>{type_title} (Host: {reader_name})</b> cho sách: <code>{file_name}</code>!\n⏳ Đang đưa vào hàng đợi...",
-                    reply_to_message_id=msg_id,
-                    thread_id=thread_id,
-                )
-                self.job_queue.put({
+                self._enqueue_job({
                     "type": job_type,
                     "action": action_code,
                     "file_id": doc["file_id"],
@@ -2898,6 +3188,12 @@ class TelegramBookBot:
                     "msg_id": msg_id,
                     "sender_name": sender_name,
                 })
+                self.send_message(
+                    chat_id,
+                    f"{icon} Đã nhận yêu cầu tạo <b>{type_title} (Host: {reader_name})</b> cho sách: <code>{file_name}</code>!\n⏳ Đang đưa vào hàng đợi...",
+                    reply_to_message_id=msg_id,
+                    thread_id=thread_id,
+                )
                 return
             else:
                 # 2. Trường hợp Reply vào tin nhắn có liên kết YouTube hoặc bài viết
@@ -2922,14 +3218,7 @@ class TelegramBookBot:
                     curr_engine = self.settings.get("engine", "zerotts")
                     voice_code = self.settings.get("voice")
                     reader_name = get_reader_name(voice_code, engine=curr_engine)
-                    self.send_message(
-                        chat_id,
-                        f"{icon} Đã tìm thấy sách <b>{target_file.name}</b> trong Thư viện.\n"
-                        f"⏳ Đang đưa vào hàng đợi tạo <b>{type_title} (Host: {reader_name})</b>...",
-                        reply_to_message_id=msg_id,
-                        thread_id=thread_id,
-                    )
-                    self.job_queue.put({
+                    self._enqueue_job({
                         "type": job_type,
                         "action": action_code,
                         "file_id": None,
@@ -2939,6 +3228,13 @@ class TelegramBookBot:
                         "msg_id": msg_id,
                         "sender_name": sender_name,
                     })
+                    self.send_message(
+                        chat_id,
+                        f"{icon} Đã tìm thấy sách <b>{target_file.name}</b> trong Thư viện.\n"
+                        f"⏳ Đang đưa vào hàng đợi tạo <b>{type_title} (Host: {reader_name})</b>...",
+                        reply_to_message_id=msg_id,
+                        thread_id=thread_id,
+                    )
                     return
                 else:
                     self.send_message(
@@ -3368,13 +3664,7 @@ class TelegramBookBot:
             if doc and doc.get("file_name", "").lower().endswith((".epub", ".pdf")):
                 raw_file_name = doc["file_name"]
                 file_name = clean_book_filename(raw_file_name)
-                self.send_message(
-                    chat_id,
-                    f"📖 Đã nhận yêu cầu <b>Dịch Toàn Bộ Sách</b> cho: <code>{file_name}</code>!\n⏳ Đang đưa vào hàng đợi...",
-                    reply_to_message_id=msg_id,
-                    thread_id=thread_id,
-                )
-                self.job_queue.put({
+                self._enqueue_job({
                     "type": "translate_book",
                     "file_id": doc["file_id"],
                     "file_name": file_name,
@@ -3383,6 +3673,12 @@ class TelegramBookBot:
                     "msg_id": msg_id,
                     "sender_name": sender_name,
                 })
+                self.send_message(
+                    chat_id,
+                    f"📖 Đã nhận yêu cầu <b>Dịch Toàn Bộ Sách</b> cho: <code>{file_name}</code>!\n⏳ Đang đưa vào hàng đợi...",
+                    reply_to_message_id=msg_id,
+                    thread_id=thread_id,
+                )
                 return
 
             self.send_message(
@@ -3407,13 +3703,7 @@ class TelegramBookBot:
             if doc and doc.get("file_name", "").lower().endswith((".epub", ".pdf")):
                 raw_file_name = doc["file_name"]
                 file_name = clean_book_filename(raw_file_name)
-                self.send_message(
-                    chat_id,
-                    f"⚡ Đã nhận yêu cầu <b>Tóm Tắt Shortform</b> cho: <code>{file_name}</code>!\n⏳ Đang đưa vào hàng đợi...",
-                    reply_to_message_id=msg_id,
-                    thread_id=thread_id,
-                )
-                self.job_queue.put({
+                self._enqueue_job({
                     "type": "summarize_book",
                     "file_id": doc["file_id"],
                     "file_name": file_name,
@@ -3422,6 +3712,12 @@ class TelegramBookBot:
                     "msg_id": msg_id,
                     "sender_name": sender_name,
                 })
+                self.send_message(
+                    chat_id,
+                    f"⚡ Đã nhận yêu cầu <b>Tóm Tắt Shortform</b> cho: <code>{file_name}</code>!\n⏳ Đang đưa vào hàng đợi...",
+                    reply_to_message_id=msg_id,
+                    thread_id=thread_id,
+                )
                 return
 
             self.send_message(
@@ -3716,38 +4012,59 @@ class TelegramBookBot:
     def worker_loop(self) -> None:
         while self.running:
             try:
-                job = self.job_queue.get(timeout=2)
-            except queue.Empty:
+                stored_job = self.job_store.claim_next(worker_id=self.worker_id)
+            except Exception as exc:
+                print(f"[Worker] Không claim được job: {exc}", file=sys.stderr)
+                time.sleep(1)
+                continue
+            if stored_job is None:
+                time.sleep(1)
                 continue
 
+            job = stored_job.payload
             try:
-                self.process_job(job)
-            except Exception as e:
-                import traceback
-                tb_str = traceback.format_exc()
-                print(f"[Worker] Ngoại lệ khi xử lý job: {e}\n{tb_str}", file=sys.stderr)
+                processing_lock = SQLiteResourceLock(
+                    JOB_DB_PATH,
+                    PROCESSING_LOCK_NAME,
+                    lease_seconds=PROCESSING_LEASE_SECONDS,
+                )
                 try:
-                    from antigravity_healer import heal_error
-                    job_type = job.get("type", "unknown")
-                    file_name = job.get("file_name", "")
-                    thread_id = job.get("thread_id") or self.default_topic_id
-
-                    def retry_job():
-                        print(f"[Worker] Tự động thử lại job sau khi sửa lỗi: {job_type} - {file_name}")
-                        self.process_job(job)
-
-                    heal_error(
-                        error=e,
-                        traceback_str=tb_str,
-                        failing_file="scripts/telegram_inbound_bot.py",
-                        context_info=f"Job Type: {job_type}, File: {file_name}, Chat: {job.get('chat_id')}",
-                        telegram_thread_id=thread_id,
-                        retry_fn=retry_job,
+                    with RenewableLockGuard(processing_lock):
+                        with self._durable_job_context(stored_job):
+                            self.process_job(job)
+                finally:
+                    processing_lock.close()
+                self.job_store.complete(
+                    stored_job.id,
+                    output_metadata={"job_type": stored_job.job_type},
+                    claim_token=stored_job.claim_token,
+                )
+                print(f"[Worker] Hoàn tất {stored_job.id[:10]} ({stored_job.job_type})")
+            except LockNotAvailableError as exc:
+                print(f"[Worker] Processing lock đang bận: {exc}", file=sys.stderr)
+                try:
+                    self.job_store.fail(
+                        stored_job.id,
+                        f"processing lock unavailable: {exc}",
+                        retryable=True,
+                        claim_token=stored_job.claim_token,
                     )
-                except Exception as heal_err:
-                    print(f"[Worker] Lỗi triệu hồi healer: {heal_err}", file=sys.stderr)
-            finally:
-                self.job_queue.task_done()
+                except Exception as store_err:
+                    print(f"[Worker] Không ghi được retry: {store_err}", file=sys.stderr)
+            except Exception as exc:
+                print(
+                    f"[Worker] Job {stored_job.id[:10]} ({stored_job.job_type}) thất bại: {exc}",
+                    file=sys.stderr,
+                )
+                try:
+                    failed = self.job_store.fail(
+                        stored_job.id,
+                        exc,
+                        claim_token=stored_job.claim_token,
+                    )
+                    print(f"[Worker] Trạng thái mới: {failed.status.value}", file=sys.stderr)
+                except Exception as store_err:
+                    print(f"[Worker] Không ghi được trạng thái lỗi: {store_err}", file=sys.stderr)
 
     def process_job(self, job: dict[str, Any]) -> None:
         job_type = job.get("type", "summarize_book")
@@ -4628,7 +4945,17 @@ class TelegramBookBot:
         # Chỉ hỏi xác nhận khi thực sự có nhiều người nói
         if not plan.is_multi:
             upd(4, "Chỉ có một người nói — bỏ qua bước chọn giọng, bắt đầu render...")
-            self.job_queue.put({"type": "article_yt_podcast_render", "cast_token": token})
+            self._enqueue_job(
+                {
+                    "type": "article_yt_podcast_render",
+                    "cast_token": token,
+                    "chat_id": chat_id,
+                    "thread_id": thread_id,
+                    "msg_id": msg_id,
+                },
+                action="cast_render",
+                source_key=f"telegram:cast:{token}:render",
+            )
             return
 
         if status_msg_id:
@@ -5419,6 +5746,11 @@ class TelegramBookBot:
             {"command": "model", "description": "🧠 Chọn mô hình AI (Flash / Pro)"},
             {"command": "sponsorblock", "description": "🚫 Bật/tắt cắt quảng cáo tài trợ trong video"},
             {"command": "status", "description": "🟢 Kiểm tra hàng đợi & hệ thống"},
+            {"command": "jobs", "description": "🔐 Admin: xem các job bền vững"},
+            {"command": "job", "description": "🔐 Admin: xem chi tiết một job"},
+            {"command": "retry", "description": "🔐 Admin: retry lỗi transient"},
+            {"command": "review", "description": "🔐 Admin: xác nhận delivery UNKNOWN"},
+            {"command": "cancel", "description": "🔐 Admin: hủy job chưa chạy"},
             {"command": "heal", "description": "🤖 Antigravity Auto-Heal: Tự sửa lỗi code & hệ thống"},
             {"command": "heallog", "description": "📋 Lịch sử các lần Antigravity tự sửa lỗi"},
             {"command": "help", "description": "❓ Trợ giúp nhanh cách gửi sách"},
@@ -5434,6 +5766,21 @@ class TelegramBookBot:
 
     # ── 10. Vòng lặp chính Long-polling ──
     def run(self) -> None:
+        if not self.instance_lock.acquire():
+            print("⛔ Telegram bot đã có một instance khác đang chạy.", file=sys.stderr)
+            self.instance_lock.close()
+            self.job_store.close()
+            return
+        try:
+            recovered = self.job_store.recover_interrupted()
+            if recovered:
+                print(f"⚠️ Đã chuyển {recovered} job bị gián đoạn sang needs_review.")
+            self._run_locked()
+        finally:
+            self.instance_lock.close()
+            self.job_store.close()
+
+    def _run_locked(self) -> None:
         print("🤖 Telegram Book Bot (Dịch thuật & Tóm tắt Shortform) đang khởi động...")
         try:
             r = requests.get(f"{self.api_url}/getMe", timeout=12)
@@ -5472,6 +5819,9 @@ class TelegramBookBot:
 
         while self.running:
             try:
+                if not self.instance_lock.refresh():
+                    print("⛔ Mất khóa instance; dừng bot để tránh chạy kép.", file=sys.stderr)
+                    return
                 params = {
                     "offset": self.offset,
                     "timeout": 25,
@@ -5485,24 +5835,36 @@ class TelegramBookBot:
                     continue
 
                 for update in data.get("result", []):
-                    self.offset = update["update_id"] + 1
-
-                    # 1. Xử lý Callback Query (Nút bấm Inline Keyboard)
-                    callback_query = update.get("callback_query")
-                    if callback_query:
-                        self.handle_callback_query(callback_query)
-                        continue
-
-                    # 2. Xử lý Tin nhắn thông thường
-                    message = update.get("message")
-                    if message:
-                        self.handle_message(message)
+                    self._process_update(update)
 
             except requests.RequestException:
                 time.sleep(3)
             except Exception as e:
                 print(f"[MainLoop] Ngoại lệ không mong muốn: {e}", file=sys.stderr)
                 time.sleep(2)
+
+    def _process_update(self, update: dict[str, Any]) -> None:
+        """Handle one update and advance the offset only after durable save."""
+
+        update_id = update["update_id"]
+        self._current_update_id = update_id
+        self._current_callback_query_id = None
+        try:
+            callback_query = update.get("callback_query")
+            if callback_query:
+                self._current_callback_query_id = callback_query.get("id")
+                self.handle_callback_query(callback_query)
+            else:
+                message = update.get("message")
+                if message:
+                    self.handle_message(message)
+
+            next_offset = update_id + 1
+            self._save_telegram_offset(next_offset)
+            self.offset = next_offset
+        finally:
+            self._current_update_id = None
+            self._current_callback_query_id = None
 
 
 def main():
