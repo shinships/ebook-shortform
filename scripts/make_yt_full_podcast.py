@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -112,6 +113,17 @@ def run_full_podcast(
             voice_map[sp.id] = guest_voice
         else:
             voice_map[sp.id] = host_voice
+
+    # Bảo đảm podcast đối thoại có ít nhất một giọng nam và một giọng nữ,
+    # kể cả khi metadata phụ đề không xác định được giới tính người dẫn.
+    speaker_voices = {voice_map[sp.id] for sp in plan.speakers}
+    if len(plan.speakers) >= 2 and len(speaker_voices) == 1:
+        female_candidate = next(
+            (sp for sp in plan.speakers if sp.gender == "female"),
+            plan.speakers[-1],
+        )
+        voice_map[female_candidate.id] = guest_voice
+
     voice_map["HOST"] = host_voice
     print(f"   🎭 Dàn giọng đọc: {describe_cast(voice_map, engine)}")
 
