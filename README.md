@@ -73,6 +73,13 @@ Mở file `.env` (tạo từ `.env.example`) và điền các thông tin của b
 GEMINI_API_KEY="your_gemini_api_key"
 GOOGLE_CLOUD_PROJECT="your_gcp_project_id"
 
+# AICoworker OpenAI-compatible proxy (tùy chọn; export trong environment của process)
+# LLM_PROVIDER="aicoworker"
+# LLM_MODEL="your-primary-proxy-model"
+# AICOWORKER_LLM_BASE_URL="http://127.0.0.1:23334/v1"
+# AICOWORKER_LLM_API_KEY="your_proxy_api_key"
+# AICOWORKER_LLM_FALLBACK_MODELS="fallback-model-a,fallback-model-b"
+
 # Telegram Bot (để gửi và nhận file qua Telegram 24/7)
 TELEGRAM_BOT_TOKEN="your_bot_token_here"
 TELEGRAM_CHAT_ID="-100xxxxxxxxxx"
@@ -91,12 +98,24 @@ VBEE_TOKEN="your_vbee_jwt_token"
 VBEE_VOICE="hn_female_maiphuong_vdts_48k-fhg"
 ```
 
+Các biến AICoworker ở trên cần được export vào environment của process; ứng
+dụng không lấy cấu hình proxy từ `.env`.
+
 ### 2. Các tùy chọn Backend LLM
 
 | Backend | Biến môi trường / Cấu hình | Model mặc định | Ghi chú |
 |---|---|---|---|
 | **Google AI Studio** *(chính)* | `GEMINI_API_KEY` | `gemini-3.7-flash` | Đơn giản, tốc độ cao tại [aistudio.google.com](https://aistudio.google.com/apikey). |
 | **Google Cloud Vertex AI** *(backup)* | `GOOGLE_CLOUD_PROJECT` | `gemini-3.6-flash` | Cho enterprise/GCP. Cần `gcloud auth application-default login`. Region mặc định `global`. |
+| **AICoworker proxy** *(tường minh)* | `LLM_PROVIDER=aicoworker`, `AICOWORKER_LLM_API_KEY` | `LLM_MODEL` | Endpoint mặc định `http://127.0.0.1:23334/v1`; có thể đặt `AICOWORKER_LLM_BASE_URL` và fallback models. |
+
+Khi dùng AICoworker, Gateway phải đang chạy và mở LLM Proxy trên máy local.
+Bắt buộc đặt `AICOWORKER_LLM_API_KEY` và `LLM_MODEL` trong environment của
+process (không dùng `--model` để cấu hình proxy).
+`AICOWORKER_LLM_FALLBACK_MODELS` là danh sách model phân tách bằng
+dấu phẩy, được thử theo đúng thứ tự sau khi primary hết retry tạm thời. Backend
+không retry lỗi 4xx cố định như authentication hoặc bad request. Nếu không đặt
+`LLM_PROVIDER`, hành vi các backend hiện có vẫn giữ nguyên.
 
 ---
 

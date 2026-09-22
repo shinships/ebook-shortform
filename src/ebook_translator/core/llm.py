@@ -1,12 +1,14 @@
-"""Wrapper goi LLM API dung chung: retry, dem token.
+"""Wrapper gọi LLM API dùng chung: retry, đếm token.
 
-Hai backend (tu dong chon theo env vars):
+Các backend (tự động chọn theo env vars):
 - Google AI Studio (GEMINI_API_KEY / GOOGLE_API_KEY): google-genai SDK, chi
   can API key, khong can GCP project.
 - Gemini qua Google Cloud Vertex AI (--project / GOOGLE_CLOUD_PROJECT):
   google-genai SDK, xac thuc bang ADC cua gcloud.
+- AICoworker proxy (LLM_PROVIDER=aicoworker): OpenAI SDK tới endpoint tương
+  thích OpenAI, cấu hình hoàn toàn bằng environment.
 
-Ca hai backend dung chung interface complete(system, messages, max_tokens).
+Các backend dùng chung interface complete(system, messages, max_tokens).
 """
 
 from __future__ import annotations
@@ -55,8 +57,12 @@ def _load_env_file(override: bool = True) -> None:
                     line = line.strip()
                     if not line or line.startswith("#") or "=" not in line:
                         continue
-                    k, v = line.split("=", 1)
-                    k = k.strip()
+                    k = line.split("=", 1)[0].strip()
+                    # Provider proxy must be selected/configured by the
+                    # process environment, never by a local config file.
+                    if k == "LLM_PROVIDER" or k.startswith("AICOWORKER_LLM_"):
+                        continue
+                    _, v = line.split("=", 1)
                     v = v.strip().strip("'\"")
                     if k:
                         if override or k not in os.environ:
@@ -65,12 +71,25 @@ def _load_env_file(override: bool = True) -> None:
                 pass
             break
 
-_load_env_file()
-
 # --- Model mac dinh theo tung backend ---
 VERTEX_DEFAULT_MODEL = "gemini-3.6-flash"
 GOOGLE_AI_DEFAULT_MODEL = "gemini-3.7-flash"
 GOOGLE_AI_FALLBACK_MODELS: list[str] = ["gemini-3.6-flash", "gemini-3.8-flash", "gemini-3.5-flash"]
+AICOWORKER_LLM_DEFAULT_BASE_URL = "http://127.0.0.1:23334/v1"
+AICOWORKER_PROVIDER_ALIASES = frozenset(
+    {"aicoworker", "aicoworker-proxy", "aicoworker_proxy", "aicoworkerproxy"}
+)
+
+
+def _is_aicoworker_provider(value: str | None) -> bool:
+    normalized = (value or "").strip().lower().replace("_", "-")
+    return normalized in AICOWORKER_PROVIDER_ALIASES
+
+
+# AICoworker is deliberately environment-only. Existing backends retain
+# their historical .env loading behavior.
+if not _is_aicoworker_provider(os.environ.get("LLM_PROVIDER")):
+    _load_env_file()
 
 
 # Aliases giu tuong thich nguoc (import tu ngoai)
@@ -100,8 +119,11 @@ class LLMClient:
         region: str | None = None,
     ):
         model_str = model or os.environ.get("LLM_MODEL") or ""
-        
-        if model_str.startswith("deepseek") or model_str.startswith("gpt") or model_str.startswith("o1") or model_str.startswith("o3"):
+
+        if _is_aicoworker_provider(os.environ.get("LLM_PROVIDER")):
+            self.provider = "aicoworker"
+            self._init_aicoworker(model_str)
+        elif model_str.startswith("deepseek") or model_str.startswith("gpt") or model_str.startswith("o1") or model_str.startswith("o3"):
             self.provider = "openai"
             self._init_openai(model_str)
         else:
@@ -168,6 +190,53 @@ class LLMClient:
             
         self._fallback_models = []
 
+    def _init_aicoworker(self, _model: str | None) -> None:
+        """Khởi tạo OpenAI-compatible AICoworker proxy từ environment."""
+        import openai
+
+        api_key = (os.environ.get("AICOWORKER_LLM_API_KEY") or "").strip()
+        if not api_key:
+            raise SystemExit(
+                "Không tìm thấy AICOWORKER_LLM_API_KEY "
+                "(bắt buộc khi LLM_PROVIDER=aicoworker)"
+            )
+
+        # Proxy configuration is environment-only; unlike the legacy backends,
+        # CLI/model constructor overrides are intentionally ignored here.
+        selected_model = (os.environ.get("LLM_MODEL") or "").strip()
+        if not selected_model:
+            raise SystemExit(
+                "Không tìm thấy LLM_MODEL (bắt buộc khi LLM_PROVIDER=aicoworker)"
+            )
+
+        base_url = (
+            os.environ.get("AICOWORKER_LLM_BASE_URL")
+            or AICOWORKER_LLM_DEFAULT_BASE_URL
+        ).strip() or AICOWORKER_LLM_DEFAULT_BASE_URL
+        fallback_models = _parse_fallback_models(
+            os.environ.get("AICOWORKER_LLM_FALLBACK_MODELS"), selected_model
+        )
+
+        try:
+            self.client = openai.OpenAI(api_key=api_key, base_url=base_url)
+        except Exception as exc:
+            # Không đưa exception/URL vào stderr: SDK có thể phản chiếu thông tin
+            # nhạy cảm từ cấu hình endpoint.
+            raise SystemExit(
+                "Không khởi tạo được AICoworker LLM proxy; "
+                "kiểm tra AICOWORKER_LLM_BASE_URL và API key"
+            ) from exc
+
+        self.model = selected_model
+        # Tuple immutable: mỗi complete() sẽ tạo thứ tự fallback cục bộ mới.
+        self._aicoworker_fallback_models = tuple(fallback_models)
+        self._fallback_models = tuple(fallback_models)
+        print(
+            f"  Backend: AICoworker proxy — model {self.model} "
+            f"(fallback {len(fallback_models)})",
+            file=sys.stderr,
+        )
+
     # ---- API calls ----
 
     def complete(
@@ -181,6 +250,8 @@ class LLMClient:
 
         json_mode=True: yeu cau model tra JSON hop le.
         """
+        if self.provider == "aicoworker":
+            return self._complete_aicoworker(system, messages, max_tokens, json_mode)
         if self.provider == "openai":
             return self._complete_openai(system, messages, max_tokens, json_mode)
         return self._complete_gemini(system, messages, max_tokens, json_mode)
@@ -189,28 +260,8 @@ class LLMClient:
         self, system: str, messages: list[dict], max_tokens: int, json_mode: bool = False
     ) -> str:
         import openai
-        
-        # Chuyển đổi format messages
-        oai_messages = [{"role": "system", "content": system}]
-        for msg in messages:
-            role = "user" if msg.get("role") == "user" else "assistant"
-            content = msg.get("content", "")
-            if isinstance(content, list):
-                # Gửi text, nếu có ảnh thì tùy model có support Vision hay không
-                # DeepSeek hiện không support Vision, OpenAI thì có
-                oai_content = []
-                for block in content:
-                    if block.get("type") == "text":
-                        oai_content.append({"type": "text", "text": block["text"]})
-                    elif block.get("type") == "image":
-                        src = block["source"]
-                        oai_content.append({
-                            "type": "image_url",
-                            "image_url": {"url": f"data:{src['media_type']};base64,{src['data']}"}
-                        })
-                oai_messages.append({"role": role, "content": oai_content})
-            else:
-                oai_messages.append({"role": role, "content": content})
+
+        oai_messages = _to_openai_messages(system, messages)
                 
         kwargs = {
             "model": self.model,
@@ -227,9 +278,7 @@ class LLMClient:
         for attempt in range(1, MAX_RETRIES + 1):
             try:
                 resp = self.client.chat.completions.create(**kwargs)
-                if resp.usage:
-                    self.input_tokens += resp.usage.prompt_tokens
-                    self.output_tokens += resp.usage.completion_tokens
+                self._record_openai_usage(resp)
                 return resp.choices[0].message.content or ""
             except (openai.RateLimitError, openai.APIError) as exc:
                 last_exc = exc
@@ -259,6 +308,84 @@ class LLMClient:
         if last_exc:
             raise last_exc
         raise RuntimeError("Đã vượt quá số lần thử lại tối đa")
+
+    def _complete_aicoworker(
+        self, system: str, messages: list[dict], max_tokens: int, json_mode: bool = False
+    ) -> str:
+        """Gọi proxy, retry lỗi tạm thời rồi xoay fallback model theo thứ tự."""
+        import openai
+
+        oai_messages = _to_openai_messages(system, messages)
+        # Không pop/mutate self._aicoworker_fallback_models: mỗi lần gọi bắt đầu
+        # lại với primary và một thứ tự fallback mới.
+        models = [self.model, *self._aicoworker_fallback_models]
+        kwargs = {
+            "messages": oai_messages,
+            "max_tokens": max_tokens,
+        }
+        if json_mode:
+            kwargs["response_format"] = {"type": "json_object"}
+
+        for model_index, model in enumerate(models):
+            try:
+                return self._complete_aicoworker_model(
+                    openai, model, kwargs
+                )
+            except Exception as exc:
+                if not _is_retryable_aicoworker_error(exc, openai):
+                    raise
+                if model_index >= len(models) - 1:
+                    raise
+                next_model = models[model_index + 1]
+                print(
+                    f"  [aicoworker fallback] Model {model} tạm thời không khả dụng; "
+                    f"chuyển sang {next_model}",
+                    file=sys.stderr,
+                )
+
+        raise RuntimeError("AICoworker không còn model dự phòng")
+
+    def _complete_aicoworker_model(self, openai, model: str, kwargs: dict) -> str:
+        delay = 5.0
+        request_kwargs = {"model": model, **kwargs}
+
+        for attempt in range(1, MAX_RETRIES + 1):
+            try:
+                resp = self.client.chat.completions.create(**request_kwargs)
+                self._record_openai_usage(resp)
+                return resp.choices[0].message.content or ""
+            except openai.APIError as exc:
+                if not _is_retryable_aicoworker_error(exc, openai):
+                    raise
+                if attempt == MAX_RETRIES:
+                    raise
+                _print_aicoworker_retry(attempt, exc, delay)
+                time.sleep(delay)
+                delay = min(delay * 2, 60)
+            except NETWORK_ERRORS as exc:
+                if not _is_retryable_aicoworker_error(exc, openai):
+                    raise
+                if attempt == MAX_RETRIES:
+                    raise
+                _print_aicoworker_retry(attempt, exc, delay)
+                time.sleep(delay)
+                delay = min(delay * 2, 60)
+            except Exception as exc:
+                if not _is_retryable_aicoworker_error(exc, openai):
+                    raise
+                if attempt == MAX_RETRIES:
+                    raise
+                _print_aicoworker_retry(attempt, exc, delay)
+                time.sleep(delay)
+                delay = min(delay * 2, 60)
+
+        raise RuntimeError("Đã vượt quá số lần thử lại tối đa của AICoworker")
+
+    def _record_openai_usage(self, resp) -> None:
+        usage = getattr(resp, "usage", None)
+        if usage is not None:
+            self.input_tokens += getattr(usage, "prompt_tokens", 0) or 0
+            self.output_tokens += getattr(usage, "completion_tokens", 0) or 0
 
     def _complete_gemini(
         self, system: str, messages: list[dict], max_tokens: int, json_mode: bool = False
@@ -381,6 +508,82 @@ class LLMClient:
     @property
     def total_tokens(self) -> int:
         return self.input_tokens + self.output_tokens
+
+
+def _parse_fallback_models(raw: str | None, primary: str) -> list[str]:
+    """Đọc fallback theo thứ tự, loại mục rỗng/trùng primary/trùng nhau."""
+    models: list[str] = []
+    for candidate in (raw or "").split(","):
+        model = candidate.strip()
+        if model and model != primary and model not in models:
+            models.append(model)
+    return models
+
+
+def _to_openai_messages(system: str, messages: list[dict]) -> list[dict]:
+    """Chuyển message text/image hiện có sang format OpenAI chat completions."""
+    oai_messages = [{"role": "system", "content": system}]
+    for msg in messages:
+        role = "user" if msg.get("role") == "user" else "assistant"
+        content = msg.get("content", "")
+        if isinstance(content, list):
+            oai_content = []
+            for block in content:
+                if block.get("type") == "text":
+                    oai_content.append({"type": "text", "text": block["text"]})
+                elif block.get("type") == "image":
+                    src = block["source"]
+                    oai_content.append({
+                        "type": "image_url",
+                        "image_url": {"url": f"data:{src['media_type']};base64,{src['data']}"},
+                    })
+            oai_messages.append({"role": role, "content": oai_content})
+        else:
+            oai_messages.append({"role": role, "content": content})
+    return oai_messages
+
+
+def _openai_status_code(exc: Exception) -> int | None:
+    status_code = getattr(exc, "status_code", None)
+    if status_code is None:
+        response = getattr(exc, "response", None)
+        status_code = getattr(response, "status_code", None)
+    return status_code if isinstance(status_code, int) else None
+
+
+def _looks_like_network_failure(exc: Exception) -> bool:
+    if isinstance(exc, NETWORK_ERRORS):
+        return True
+    name = type(exc).__name__.lower()
+    if any(token in name for token in ("connection", "timeout", "network")):
+        return True
+    message = str(exc).lower()
+    return any(
+        token in message
+        for token in ("connection reset", "broken pipe", "peer closed", "network", "timeout", "errno 54")
+    )
+
+
+def _is_retryable_aicoworker_error(exc: Exception, openai) -> bool:
+    """Chỉ retry 429, 5xx, lỗi SDK không có status và lỗi mạng."""
+    status_code = _openai_status_code(exc)
+    if status_code is not None:
+        return status_code == 429 or status_code >= 500
+
+    api_error_type = getattr(openai, "APIError", None)
+    if api_error_type is not None and isinstance(exc, api_error_type):
+        return True
+
+    return _looks_like_network_failure(exc)
+
+
+def _print_aicoworker_retry(attempt: int, exc: Exception, delay: float) -> None:
+    # Chỉ in loại lỗi; message của SDK có thể chứa URL/header nhạy cảm.
+    print(
+        f"  [aicoworker retry {attempt}/{MAX_RETRIES}] "
+        f"{type(exc).__name__}; chờ {delay:.0f}s...",
+        file=sys.stderr,
+    )
 
 
 def _print_retry(attempt: int, exc: Exception, delay: float) -> None:
