@@ -1076,25 +1076,71 @@ def call_tts(
 
 # ── 8. Render đa giọng (multi-voice) ──
 
+class HostVoiceUnavailableError(ValueError):
+    """Giọng HOST đã cấu hình không tồn tại trên engine đích."""
+
+
+def _supported_voice_code(voice: str, engine: str) -> str | None:
+    """Resolve chính xác một giọng, không rơi về giọng mặc định."""
+    eng = (engine or "").lower().strip()
+    catalog = {
+        "zerotts": ZEROTTS_POPULAR_VOICES,
+        "vieneu": VIENEU_POPULAR_VOICES,
+        "vbee": VBEE_POPULAR_VOICES,
+    }.get(eng, {})
+    raw = str(voice).strip()
+    if raw in catalog:
+        return raw
+
+    norm = raw.lower().replace(" ", "").replace("_", "").replace("-", "")
+    for alias, code in VOICE_ALIASES.items():
+        alias_norm = alias.replace(" ", "").replace("_", "").replace("-", "")
+        if norm == alias_norm and code in catalog:
+            return code
+    return None
+
+
 def _resolve_cast(voice_map: dict[str, str], engine: str) -> dict[str, str]:
     """Chuyển voice_map sang không gian mã giọng của engine đang hoạt động.
 
-    Khi fallback đổi engine, resolve_voice_code("Anh Khôi", engine="zerotts") không
-    tìm thấy nên trả giọng mặc định — CẢ HAI host sẽ sập về cùng một giọng. Bước
-    sửa trùng ở đây là bắt buộc, không phải tùy chọn: nó giữ đúng giới tính của
-    từng người nói khi đổi engine, thứ mà người nghe nhận ra ngay.
+    Giữ nguyên mọi gán hợp lệ, kể cả khi một vai cố ý dùng chung
+    giọng với HOST. Khi fallback sang engine khác, chỉ phân lại những
+    giọng không được hỗ trợ. HOST luôn được ghim trước; nếu giọng
+    HOST không có trên engine đích thì engine đó phải thất bại thay vì
+    âm thầm thay bằng giọng mặc định.
     """
-    resolved = {sid: resolve_voice_code(code, engine=engine) for sid, code in voice_map.items()}
-    if len(set(resolved.values())) == len(resolved):
-        return resolved
+    eng = (engine or "").lower().strip()
+    supported = {
+        sid: resolved
+        for sid, code in voice_map.items()
+        if (resolved := _supported_voice_code(code, eng)) is not None
+    }
 
+    host_sid = next((sid for sid in voice_map if str(sid).upper() == "HOST"), None)
+    if host_sid is not None and host_sid not in supported:
+        raise HostVoiceUnavailableError(
+            f"Giọng HOST '{voice_map[host_sid]}' không khả dụng trên engine '{eng}'; "
+            "không tự động thay thế HOST."
+        )
+
+    if len(supported) == len(voice_map):
+        return supported
+
+    unsupported = [sid for sid in voice_map if sid not in supported]
     print(
-        f"🔄 [multivoice] Phát hiện giọng bị trùng sau khi chuyển sang engine '{engine}'. "
-        f"Đang phân vai lại theo giới tính gốc...",
+        f"🔄 [multivoice] Engine '{eng}' không hỗ trợ giọng của "
+        f"{', '.join(map(str, unsupported))}; chỉ phân lại các vai này...",
         file=sys.stderr,
     )
     roster = [(sid, voice_gender(code) or "male") for sid, code in voice_map.items()]
-    return pick_voices_for_cast(roster, engine=engine)
+    converted = pick_voices_for_cast(
+        roster,
+        engine=eng,
+        host_voice=supported.get(host_sid) if host_sid is not None else None,
+        overrides=supported,
+    )
+    # Khôi phục thứ tự input để log và output luôn tất định.
+    return {sid: converted[sid] for sid in voice_map}
 
 
 def _render_multivoice_numpy(

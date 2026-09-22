@@ -1,10 +1,12 @@
 import concurrent.futures
+import importlib
 import os
 import sys
 import tempfile
 import threading
 import types
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -16,11 +18,51 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from ebook_translator.job_store import DeliveryState, JobStatus, SQLiteJobStore, SQLiteResourceLock
 
 
-def _stub_module(name: str, **attributes: object) -> None:
+_MISSING = object()
+
+
+def _stub_module(name: str, **attributes: object) -> types.ModuleType:
     module = types.ModuleType(name)
     for key, value in attributes.items():
         setattr(module, key, value)
-    sys.modules[name] = module
+    return module
+
+
+@contextmanager
+def _scoped_module_stubs(stubs: dict[str, types.ModuleType]):
+    previous_modules = {name: sys.modules.get(name, _MISSING) for name in stubs}
+    previous_parent_attributes = {}
+    for name in stubs:
+        parent_name, separator, child_name = name.rpartition(".")
+        if not separator:
+            continue
+        parent = sys.modules.get(parent_name)
+        previous_parent_attributes[(parent_name, child_name)] = (
+            parent,
+            getattr(parent, child_name, _MISSING) if parent is not None else _MISSING,
+        )
+
+    sys.modules.update(stubs)
+    try:
+        yield
+    finally:
+        for name, previous in previous_modules.items():
+            if previous is _MISSING:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = previous
+
+        for (parent_name, child_name), (previous_parent, previous_attribute) in (
+            previous_parent_attributes.items()
+        ):
+            parent = previous_parent or sys.modules.get(parent_name)
+            if parent is None:
+                continue
+            if previous_attribute is _MISSING:
+                if hasattr(parent, child_name):
+                    delattr(parent, child_name)
+            else:
+                setattr(parent, child_name, previous_attribute)
 
 
 def _load_bot_module():
@@ -30,79 +72,89 @@ def _load_bot_module():
     requests.RequestException = type("RequestException", (Exception,), {})
     requests.get = lambda *args, **kwargs: None
     requests.post = lambda *args, **kwargs: None
-    sys.modules["requests"] = requests
+    stubs = {
+        "requests": requests,
+        "ebook_translator.core.article": _stub_module(
+            "ebook_translator.core.article",
+            ArticleContent=object,
+            TranslatedArticle=object,
+            fetch_and_parse_article=lambda *args, **kwargs: None,
+            generate_article_audio=lambda *args, **kwargs: None,
+            translate_article=lambda *args, **kwargs: None,
+        ),
+        "ebook_translator.core.llm": _stub_module("ebook_translator.core.llm", LLMClient=object),
+        "ebook_translator.core.tags": _stub_module(
+            "ebook_translator.core.tags",
+            format_tags=lambda *args, **kwargs: "",
+            generate_topic_tags=lambda *args, **kwargs: [],
+        ),
+        "ebook_translator.core.sponsorblock": _stub_module(
+            "ebook_translator.core.sponsorblock",
+            ALL_CATEGORIES=[],
+            CATEGORY_LABELS_VI={},
+            DEFAULT_CATEGORIES=[],
+        ),
+        "ebook_translator.core.youtube": _stub_module(
+            "ebook_translator.core.youtube",
+            compact_chapter_spec=lambda *args, **kwargs: "",
+            extract_time_from_url=lambda *args, **kwargs: None,
+            format_time_str=lambda *args, **kwargs: "",
+            get_youtube_chapters=lambda *args, **kwargs: [],
+            is_youtube_url=lambda *args, **kwargs: False,
+            parse_chapter_spec=lambda *args, **kwargs: [],
+            youtube_to_article=lambda *args, **kwargs: None,
+        ),
+        "ebook_translator.recommender": _stub_module(
+            "ebook_translator.recommender",
+            CATEGORIES=[],
+            SEED_RECOMMENDATIONS=[],
+            book_recommender=object(),
+        ),
+        "generate_podcast": _stub_module(
+            "generate_podcast",
+            PODCASTS_DIR=ROOT / "output" / "podcasts",
+            POPULAR_VOICES=[],
+            VIENEU_POPULAR_VOICES=[],
+            VOICE_TO_READER_NAME={},
+            ZEROTTS_POPULAR_VOICES=[],
+            call_tts=lambda *args, **kwargs: None,
+            call_vieneu_tts=lambda *args, **kwargs: None,
+            call_zerotts_tts=lambda *args, **kwargs: None,
+            create_podcast_for_book=lambda *args, **kwargs: None,
+            generate_podcast_script=lambda *args, **kwargs: None,
+            generate_critique_section=lambda *args, **kwargs: None,
+            build_full_podcast_turns=lambda *args, **kwargs: None,
+            render_full_podcast_episodes=lambda *args, **kwargs: None,
+            get_reader_name=lambda *args, **kwargs: "",
+            load_env=lambda *args, **kwargs: {},
+            resolve_voice_code=lambda *args, **kwargs: None,
+        ),
+        "ebook_translator.core.speakers": _stub_module(
+            "ebook_translator.core.speakers", detect_speakers=lambda *args, **kwargs: []
+        ),
+        "ebook_translator.core.tts": _stub_module(
+            "ebook_translator.core.tts",
+            pick_voices_for_cast=lambda *args, **kwargs: [],
+            describe_cast=lambda *args, **kwargs: "",
+            list_voices_by_gender=lambda *args, **kwargs: [],
+            voice_gender=lambda *args, **kwargs: "",
+            ensure_under_telegram_limit=lambda *args, **kwargs: None,
+            estimate_duration_sec=lambda *args, **kwargs: 0,
+        ),
+        "send_weekly_recommendations": _stub_module(
+            "send_weekly_recommendations", build_recommendations_keyboard=lambda *args, **kwargs: {}
+        ),
+    }
 
-    _stub_module(
-        "ebook_translator.core.article",
-        ArticleContent=object,
-        TranslatedArticle=object,
-        fetch_and_parse_article=lambda *args, **kwargs: None,
-        generate_article_audio=lambda *args, **kwargs: None,
-        translate_article=lambda *args, **kwargs: None,
-    )
-    _stub_module("ebook_translator.core.llm", LLMClient=object)
-    _stub_module(
-        "ebook_translator.core.tags",
-        format_tags=lambda *args, **kwargs: "",
-        generate_topic_tags=lambda *args, **kwargs: [],
-    )
-    _stub_module(
-        "ebook_translator.core.sponsorblock",
-        ALL_CATEGORIES=[],
-        CATEGORY_LABELS_VI={},
-        DEFAULT_CATEGORIES=[],
-    )
-    _stub_module(
-        "ebook_translator.core.youtube",
-        compact_chapter_spec=lambda *args, **kwargs: "",
-        extract_time_from_url=lambda *args, **kwargs: None,
-        format_time_str=lambda *args, **kwargs: "",
-        get_youtube_chapters=lambda *args, **kwargs: [],
-        is_youtube_url=lambda *args, **kwargs: False,
-        parse_chapter_spec=lambda *args, **kwargs: [],
-        youtube_to_article=lambda *args, **kwargs: None,
-    )
-    _stub_module(
-        "ebook_translator.recommender",
-        CATEGORIES=[],
-        SEED_RECOMMENDATIONS=[],
-        book_recommender=object(),
-    )
-    _stub_module(
-        "generate_podcast",
-        PODCASTS_DIR=ROOT / "output" / "podcasts",
-        POPULAR_VOICES=[],
-        VIENEU_POPULAR_VOICES=[],
-        VOICE_TO_READER_NAME={},
-        ZEROTTS_POPULAR_VOICES=[],
-        call_tts=lambda *args, **kwargs: None,
-        call_vieneu_tts=lambda *args, **kwargs: None,
-        call_zerotts_tts=lambda *args, **kwargs: None,
-        create_podcast_for_book=lambda *args, **kwargs: None,
-        generate_podcast_script=lambda *args, **kwargs: None,
-        generate_critique_section=lambda *args, **kwargs: None,
-        build_full_podcast_turns=lambda *args, **kwargs: None,
-        render_full_podcast_episodes=lambda *args, **kwargs: None,
-        get_reader_name=lambda *args, **kwargs: "",
-        load_env=lambda *args, **kwargs: {},
-        resolve_voice_code=lambda *args, **kwargs: None,
-    )
-    _stub_module("ebook_translator.core.speakers", detect_speakers=lambda *args, **kwargs: [])
-    _stub_module(
-        "ebook_translator.core.tts",
-        pick_voices_for_cast=lambda *args, **kwargs: [],
-        describe_cast=lambda *args, **kwargs: "",
-        list_voices_by_gender=lambda *args, **kwargs: [],
-        voice_gender=lambda *args, **kwargs: "",
-        ensure_under_telegram_limit=lambda *args, **kwargs: None,
-        estimate_duration_sec=lambda *args, **kwargs: 0,
-    )
-    _stub_module("send_weekly_recommendations", build_recommendations_keyboard=lambda *args, **kwargs: {})
-
-    sys.modules.pop("telegram_inbound_bot", None)
-    import telegram_inbound_bot
-
-    return telegram_inbound_bot
+    previous_bot_module = sys.modules.pop("telegram_inbound_bot", _MISSING)
+    try:
+        with _scoped_module_stubs(stubs):
+            return importlib.import_module("telegram_inbound_bot")
+    finally:
+        if previous_bot_module is _MISSING:
+            sys.modules.pop("telegram_inbound_bot", None)
+        else:
+            sys.modules["telegram_inbound_bot"] = previous_bot_module
 
 
 bot_module = _load_bot_module()
