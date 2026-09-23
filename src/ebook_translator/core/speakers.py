@@ -209,7 +209,16 @@ def _turns_from_name_labels(text: str) -> tuple[list[tuple[str, str]], int, dict
             id_to_display[name_to_id[key]] = label
         sid = name_to_id[key]
         turns.append((sid, body))
-        stripped_chars += len(label) + 1   # +1 cho dấu ':'
+        # +1 cho dấu ':'. PHẢI đếm nhãn sau khi bỏ khoảng trắng nội bộ (vd. "Fei-Fei
+        # Li", "Andrew Huberman") vì bất biến "không mất chữ" ở detect_speakers() so
+        # sánh trên bản đã strip toàn bộ whitespace (_norm()); đếm len(label) thô sẽ
+        # đếm dư mỗi khoảng trắng trong tên, khiến turn_chars > original_chars một
+        # lượng đúng bằng số khoảng trắng trong các nhãn tên. Với mọi tên có nhãn từ
+        # 2 từ trở lên (gần như mọi tên người thật), lệch này khiến bất biến luôn
+        # false-fail và detect_speakers() ÂM THẦM quay về single-speaker — toàn bộ
+        # hội thoại 2 vai bị gộp và đọc bởi MỘT giọng duy nhất kèm nguyên nhãn tên
+        # chưa gỡ trong nội dung.
+        stripped_chars += len(re.sub(r"\s+", "", label)) + 1
 
     return turns, stripped_chars, id_to_display
 
