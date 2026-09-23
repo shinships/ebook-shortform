@@ -1612,12 +1612,12 @@ def split_into_episodes(
 
 
 def episode_output_paths(base_path: Path, n_parts: int) -> list[Path]:
-    """1 tập -> [base]; N tập -> base_phan_01.mp3, base_phan_02.mp3, ..."""
+    """1 tập -> [base]; N tập -> base_e1.mp3, base_e2.mp3, ..."""
     base_path = Path(base_path)
     if n_parts <= 1:
         return [base_path]
     return [
-        base_path.with_name(f"{base_path.stem}_phan_{i:02d}{base_path.suffix}")
+        base_path.with_name(f"{base_path.stem}_e{i}{base_path.suffix}")
         for i in range(1, n_parts + 1)
     ]
 
