@@ -5032,26 +5032,22 @@ class TelegramBookBot:
             video_title = re.sub(r"^\[[^\]]+\]\s*", "", video_title).strip()
             base_stem = build_episode_file_stem(video_title)
             episode_count = len(episodes)
+            # Những phân đoạn khác của cùng video phải nối tiếp pN, không đè p1.
+            part_start = 1
+            while any((PODCASTS_DIR / f"{build_episode_file_stem(video_title, part_name=f'p{n}')}.mp3").exists()
+                      for n in range(part_start, part_start + episode_count)):
+                part_start += 1
             if episode_count == 1:
-                base_stem = build_episode_file_stem(video_title, part_name="p1")
-
-            # Tên chỉ gồm title+pN có thể trùng giữa nhiều phân đoạn cùng video.
-            # Chặn trước khi ghi script/render để không ghi đè MP3 đã xuất bản.
-            target_stems = [build_episode_file_stem(video_title, part_name=f"p{i}") for i in range(1, episode_count + 1)]
+                base_stem = build_episode_file_stem(video_title, part_name=f"p{part_start}")
             render_stems = [base_stem] if episode_count == 1 else [f"{base_stem}_e{i}" for i in range(1, episode_count + 1)]
-            existing = [stem for stem in set(target_stems + render_stems) if (PODCASTS_DIR / f"{stem}.mp3").exists()]
-            if existing:
-                self.send_message(
-                    chat_id, f"❌ Tên podcast đã tồn tại: {', '.join(existing)}. Không ghi đè tập cũ; cần chọn phần khác.",
-                    reply_to_message_id=msg_id, thread_id=thread_id,
-                )
-                return
+            if any((PODCASTS_DIR / f"{stem}.mp3").exists() for stem in render_stems):
+                raise FileExistsError("Tên file render tạm đã tồn tại; không ghi đè podcast cũ")
 
             # Lưu kịch bản và tiêu đề RSS theo đúng stem của MP3 sẽ render.
             PODCASTS_DIR.mkdir(parents=True, exist_ok=True)
             for i, ep in enumerate(episodes, 1):
-                episode_stem = base_stem if episode_count == 1 else build_episode_file_stem(video_title, part_name=f"p{i}")
-                episode_title = build_episode_display_title(video_title, part_name=f"p{i}")
+                episode_stem = base_stem if episode_count == 1 else build_episode_file_stem(video_title, part_name=f"p{part_start + i - 1}")
+                episode_title = build_episode_display_title(video_title, part_name=f"p{part_start + i - 1}")
                 (PODCASTS_DIR / f"{episode_stem}_script.txt").write_text(
                     "\n\n".join(f"[{sid}] {text}" for sid, text in ep), encoding="utf-8"
                 )
@@ -5082,7 +5078,7 @@ class TelegramBookBot:
             if len(paths) > 1:
                 renamed_paths = []
                 for i, old_path in enumerate(paths, 1):
-                    new_path = PODCASTS_DIR / f"{build_episode_file_stem(video_title, part_name=f'p{i}')}.mp3"
+                    new_path = PODCASTS_DIR / f"{build_episode_file_stem(video_title, part_name=f'p{part_start + i - 1}')}.mp3"
                     if new_path.exists():
                         raise FileExistsError(f"Không ghi đè podcast đã tồn tại: {new_path}")
                     old_path.rename(new_path)
@@ -5118,7 +5114,7 @@ class TelegramBookBot:
 
             engine_label = {"zerotts": "ZeroTTS", "vieneu": "VieNeu"}.get(engine_code, "Vbee")
             for i, pth in enumerate(paths, 1):
-                episode_title = build_episode_display_title(video_title, part_name=f"p{i}")
+                episode_title = build_episode_display_title(video_title, part_name=f"p{part_start + i - 1}")
                 size_mb = pth.stat().st_size / (1024 * 1024)
                 caption = "\n".join([
                     f"🎧 <b>{episode_title}</b>",
