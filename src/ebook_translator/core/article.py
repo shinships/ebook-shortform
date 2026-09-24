@@ -99,7 +99,15 @@ class ArticleContent:
                 return f"Chuong_{ch_num:02d}_{clean}"
             return clean if clean else f"Chuong_{ch_num or 1:02d}"
 
-        clean = re.sub(r"[^\w\s-]", "", self.title).strip()
+        # Với video YouTube (video_title có sẵn), dùng tiêu đề video gốc đã cắt
+        # tiền tố series / hậu tố tác giả thay vì self.title — self.title có thể
+        # mang nhãn phân đoạn kiểu "[Đoạn 0004-hết] ..." (chốt 24/09/2026).
+        if self.video_title:
+            from ebook_translator.core.episode_naming import clean_video_title
+            base_title = clean_video_title(self.video_title)
+        else:
+            base_title = self.title
+        clean = re.sub(r"[^\w\s-]", "", base_title).strip()
         clean = re.sub(r"[-\s]+", "_", clean)
         stem = clean[:60] if clean else "article"
         domain_part = re.sub(r"[^\w]", "", self.domain)
