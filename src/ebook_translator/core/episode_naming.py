@@ -117,11 +117,19 @@ def clean_video_title(title: str | None) -> str:
         return ""
 
     # 1. Cắt hậu tố cuối cùng dạng " - Tác giả" / " | Tác giả" (kể cả en-dash/em-dash).
-    #    Chỉ cắt hậu tố CUỐI (rsplit) để không đụng dấu gạch nối nằm giữa tiêu đề gốc.
-    m_suffix = re.search(r"\s+[-–—|]\s+([^-–—|]+)$", text)
-    if m_suffix:
-        candidate = text[: m_suffix.start()].strip()
-        if len(candidate) >= 3:
+    #    Tìm dấu phân tách CUỐI CÙNG trong chuỗi (rfind), không loại trừ dấu gạch
+    #    nối nằm bên trong chính phần hậu tố (vd tên tác giả "Fei-Fei Li" vẫn phải
+    #    được cắt đúng, vì " - " ở giữa "Humanity" và "Dr. Fei-Fei Li" mới là ranh
+    #    giới thật, còn "-" trong "Fei-Fei" không có khoảng trắng bao quanh).
+    m_suffix = None
+    for sep in (" - ", " – ", " — ", " | "):
+        idx = text.rfind(sep)
+        if idx != -1 and (m_suffix is None or idx > m_suffix):
+            m_suffix = idx
+    if m_suffix is not None:
+        candidate = text[:m_suffix].strip()
+        suffix_part = text[m_suffix:].strip(" -–—|").strip()
+        if len(candidate) >= 3 and len(suffix_part) >= 1:
             text = candidate
 
     # 2. Cắt tiền tố dạng "Nhãn:" ở đầu (chỉ 1 lớp, dấu ':' đầu tiên).

@@ -93,6 +93,12 @@ class CleanVideoTitleTests(unittest.TestCase):
             "How to Win Without Crushing Your Soul",
         )
 
+    def test_author_suffix_with_hyphenated_name_still_stripped(self) -> None:
+        self.assertEqual(
+            clean_video_title("Using AI to Increase Your Intelligence & Enrich Humanity - Dr. Fei-Fei Li"),
+            "Using AI to Increase Your Intelligence & Enrich Humanity",
+        )
+
     def test_hyphen_inside_word_not_treated_as_suffix(self) -> None:
         self.assertEqual(clean_video_title("Up-to-date AI Strategy"), "Up-to-date AI Strategy")
 
