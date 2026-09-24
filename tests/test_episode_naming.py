@@ -8,6 +8,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from ebook_translator.core.episode_naming import (
     build_episode_display_title,
     build_episode_file_stem,
+    clean_video_title,
     format_chapter_label,
     format_episode_split_label,
     format_part_label,
@@ -71,6 +72,85 @@ class FormatEpisodeSplitLabelTests(unittest.TestCase):
         self.assertEqual(format_episode_split_label(2, 3), "e2")
 
 
+class CleanVideoTitleTests(unittest.TestCase):
+    def test_series_prefix_and_author_suffix_with_curly_quotes(self) -> None:
+        self.assertEqual(
+            clean_video_title(
+                'Last Lecture Series: “How to Win Without Crushing Your Soul” - Graham Weaver'
+            ),
+            "How to Win Without Crushing Your Soul",
+        )
+
+    def test_series_prefix_and_pipe_author_suffix(self) -> None:
+        self.assertEqual(
+            clean_video_title("Essentials: How to Access Your Creativity | Rick Rubin"),
+            "How to Access Your Creativity",
+        )
+
+    def test_no_prefix_or_suffix_unchanged(self) -> None:
+        self.assertEqual(
+            clean_video_title("How to Win Without Crushing Your Soul"),
+            "How to Win Without Crushing Your Soul",
+        )
+
+    def test_hyphen_inside_word_not_treated_as_suffix(self) -> None:
+        self.assertEqual(clean_video_title("Up-to-date AI Strategy"), "Up-to-date AI Strategy")
+
+    def test_time_like_colon_not_over_trimmed_when_short_remainder(self) -> None:
+        # Phần sau ':' quá ngắn (<3 ký tự) -> không cắt, coi như không phải nhãn series.
+        self.assertEqual(clean_video_title("Ep 5: AI"), "Ep 5: AI")
+
+    def test_only_dash_suffix_no_prefix(self) -> None:
+        self.assertEqual(clean_video_title("Deep Work Explained - Cal Newport"), "Deep Work Explained")
+
+    def test_only_colon_prefix_no_suffix(self) -> None:
+        self.assertEqual(clean_video_title("Essentials: How to Access Your Creativity"), "How to Access Your Creativity")
+
+    def test_empty_and_none(self) -> None:
+        self.assertEqual(clean_video_title(""), "")
+        self.assertEqual(clean_video_title(None), "")
+
+    def test_file_stem_and_display_title_use_cleaned_video_title(self) -> None:
+        title = 'Last Lecture Series: “How to Win Without Crushing Your Soul” - Graham Weaver'
+        self.assertEqual(
+            build_episode_display_title(title),
+            "How to Win Without Crushing Your Soul",
+        )
+        self.assertEqual(
+            build_episode_file_stem(title),
+            "How_to_Win_Without_Crushing_Your_Soul",
+        )
+
+        title2 = "Essentials: How to Access Your Creativity | Rick Rubin"
+        self.assertEqual(build_episode_display_title(title2), "How to Access Your Creativity")
+        self.assertEqual(build_episode_file_stem(title2), "How_to_Access_Your_Creativity")
+
+
+class BotPodcastTitleTests(unittest.TestCase):
+    def test_original_video_title_and_part_only(self) -> None:
+        # "No.1 Performance Psychologist:" đọc như nhãn series (>60 ký tự sẽ KHÔNG
+        # bị cắt, nhưng chuỗi này ngắn hơn 60 nên colon-prefix vẫn bị cắt theo quy
+        # ước mới — đây là hành vi CHỦ Ý (chốt 24/09/2026), không phải hồi quy.
+        video_title = "No.1 Performance Psychologist: The Secret to High Performance and Excellence"
+        cleaned = "The Secret to High Performance and Excellence"
+        self.assertEqual(
+            build_episode_display_title(video_title, part_name="p2"),
+            cleaned + " - p2",
+        )
+        self.assertNotIn("Đoạn", build_episode_file_stem(video_title))
+
+    def test_exact_stem_markdown_overrides_segment_prefix(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from ebook_translator.core.podcast_rss import clean_episode_title
+
+        title = "The Secret to High Performance and Excellence - p2"
+        with tempfile.TemporaryDirectory() as d:
+            mp3 = Path(d) / "Đoạn_0004_hết_No1_Performance_Psychologist_phan_02.mp3"
+            mp3.with_suffix(".md").write_text(f"# {title}\n", encoding="utf-8")
+            self.assertEqual(clean_episode_title(mp3.stem, mp3), title)
+
+
 class BuildEpisodeDisplayTitleTests(unittest.TestCase):
     def test_full_example(self) -> None:
         self.assertEqual(
@@ -82,6 +162,12 @@ class BuildEpisodeDisplayTitleTests(unittest.TestCase):
         self.assertEqual(
             build_episode_display_title("I Did It 8 Times", "1-7", "Phần 1", 2, 3),
             "I Did It 8 Times - ch1-7 - p1 - e2",
+        )
+
+    def test_part_only_omits_chapter(self) -> None:
+        self.assertEqual(
+            build_episode_display_title("AI Money", "8-13", "p2", include_chapter=False),
+            "AI Money - p2",
         )
 
     def test_no_chapter(self) -> None:
@@ -105,6 +191,12 @@ class BuildEpisodeFileStemTests(unittest.TestCase):
         self.assertEqual(
             build_episode_file_stem("I Did It 8 Times", "1-7", "Phần 1"),
             "I_Did_It_8_Times_ch1-7_p1",
+        )
+
+    def test_part_only_file_stem_omits_chapter(self) -> None:
+        self.assertEqual(
+            build_episode_file_stem("AI Money", "8-13", "p2", include_chapter=False),
+            "AI_Money_p2",
         )
 
     def test_no_labels(self) -> None:

@@ -94,6 +94,54 @@ def format_part_label(part_name: str | None) -> str:
     return ""
 
 
+def clean_video_title(title: str | None) -> str:
+    """Cắt bỏ tiền tố "Series/Label:" và hậu tố "- Tác giả" / "| Tác giả" của
+    tiêu đề video YouTube, chỉ giữ lại tiêu đề cốt lõi.
+
+    Ví dụ:
+        'Last Lecture Series: "How to Win Without Crushing Your Soul" - Graham Weaver'
+            -> 'How to Win Without Crushing Your Soul'
+        'Essentials: How to Access Your Creativity | Rick Rubin'
+            -> 'How to Access Your Creativity'
+        'How to Win' (không tiền tố/hậu tố) -> 'How to Win' (giữ nguyên)
+
+    Cố ý CHỈ cắt tiền tố dạng "Nhãn:" khi phần còn lại sau dấu ':' vẫn còn nội
+    dung đáng kể (>=3 ký tự), và chỉ cắt hậu tố khi có dấu ' - ' / ' | ' với
+    khoảng trắng hai bên (tránh cắt nhầm dấu gạch nối bên trong một cụm từ,
+    vd "Up-to-date"). Không đệ quy cắt nhiều lớp để tránh cắt quá tay.
+    """
+    if not title:
+        return ""
+    text = title.strip()
+    if not text:
+        return ""
+
+    # 1. Cắt hậu tố cuối cùng dạng " - Tác giả" / " | Tác giả" (kể cả en-dash/em-dash).
+    #    Chỉ cắt hậu tố CUỐI (rsplit) để không đụng dấu gạch nối nằm giữa tiêu đề gốc.
+    m_suffix = re.search(r"\s+[-–—|]\s+([^-–—|]+)$", text)
+    if m_suffix:
+        candidate = text[: m_suffix.start()].strip()
+        if len(candidate) >= 3:
+            text = candidate
+
+    # 2. Cắt tiền tố dạng "Nhãn:" ở đầu (chỉ 1 lớp, dấu ':' đầu tiên).
+    m_prefix = re.match(r"^([^:]{1,60}):\s*(.+)$", text)
+    if m_prefix:
+        remainder = m_prefix.group(2).strip()
+        if len(remainder) >= 3:
+            text = remainder
+
+    # 3. Bỏ dấu ngoặc kép bao quanh (thẳng lẫn kiểu in nghiêng "curly quotes").
+    text = text.strip()
+    quote_pairs = [('"', '"'), ("'", "'"), ("\u201c", "\u201d"), ("\u2018", "\u2019")]
+    for lq, rq in quote_pairs:
+        if len(text) >= 2 and text.startswith(lq) and text.endswith(rq):
+            text = text[1:-1].strip()
+            break
+
+    return text or title.strip()
+
+
 def slugify_english(text: str, max_len: int = 80) -> str:
     """Rút gọn một chuỗi (đã là tiếng Anh) thành slug ASCII an toàn cho tên file.
 
@@ -126,14 +174,16 @@ def build_episode_display_title(
     part_name: str | None = None,
     episode_index: int | None = None,
     episode_count: int | None = None,
+    include_chapter: bool = True,
 ) -> str:
     """Ghép tiêu đề hiển thị ngắn gọn kiểu 'I Did It 8 Times - ch1-7 - p1'.
 
     Dùng cho title/metadata, RSS, markdown companion và caption Telegram.
     Chỉ thêm các phần "- ch..." / "- p..." / "- eN" khi có dữ liệu tương ứng.
     """
-    parts = [base_title.strip()] if base_title else []
-    ch_label = format_chapter_label(chapter_spec)
+    cleaned_title = clean_video_title(base_title)
+    parts = [cleaned_title] if cleaned_title else []
+    ch_label = format_chapter_label(chapter_spec) if include_chapter else ""
     if ch_label:
         parts.append(ch_label)
     p_label = format_part_label(part_name)
@@ -152,14 +202,15 @@ def build_episode_file_stem(
     episode_index: int | None = None,
     episode_count: int | None = None,
     max_title_len: int = 60,
+    include_chapter: bool = True,
 ) -> str:
     """Ghép tên file (không đuôi mở rộng) kiểu 'I_Did_It_8_Times_ch1-7_p1'.
 
     Chapter/part/episode-split label được nối trực tiếp (không có underscore
     đôi) để giữ dạng ngắn gọn "ch1-7" thay vì "ch_1-7".
     """
-    slug = slugify_english(base_title, max_len=max_title_len)
-    ch_label = format_chapter_label(chapter_spec)
+    slug = slugify_english(clean_video_title(base_title), max_len=max_title_len)
+    ch_label = format_chapter_label(chapter_spec) if include_chapter else ""
     p_label = format_part_label(part_name)
     e_label = format_episode_split_label(episode_index, episode_count)
     stem_parts = [p for p in [slug, ch_label, p_label, e_label] if p]
