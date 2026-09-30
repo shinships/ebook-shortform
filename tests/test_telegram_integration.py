@@ -1,4 +1,6 @@
 import concurrent.futures
+import contextlib
+import io
 import importlib
 import os
 import sys
@@ -124,22 +126,34 @@ def _load_bot_module():
             generate_podcast_script=lambda *args, **kwargs: None,
             generate_critique_section=lambda *args, **kwargs: None,
             build_full_podcast_turns=lambda *args, **kwargs: None,
+            cast_notes_lines=lambda *args, **kwargs: [],
             render_full_podcast_episodes=lambda *args, **kwargs: None,
             get_reader_name=lambda *args, **kwargs: "",
             load_env=lambda *args, **kwargs: {},
             resolve_voice_code=lambda *args, **kwargs: None,
         ),
         "ebook_translator.core.speakers": _stub_module(
-            "ebook_translator.core.speakers", detect_speakers=lambda *args, **kwargs: []
+            "ebook_translator.core.speakers",
+            detect_speakers=lambda *args, **kwargs: [],
+            detect_video_speakers=lambda *args, **kwargs: [],
+            video_info_for=lambda *args, **kwargs: {},
         ),
         "ebook_translator.core.tts": _stub_module(
             "ebook_translator.core.tts",
+            assign_overflow_voices=lambda turns, voice_map, **kwargs: voice_map,
             pick_voices_for_cast=lambda *args, **kwargs: [],
             describe_cast=lambda *args, **kwargs: "",
             list_voices_by_gender=lambda *args, **kwargs: [],
             voice_gender=lambda *args, **kwargs: "",
             ensure_under_telegram_limit=lambda *args, **kwargs: None,
             estimate_duration_sec=lambda *args, **kwargs: 0,
+            podcast_bitrate_kbps=lambda *args, **kwargs: 96,
+            VBEE_POPULAR_VOICES={"hn_female_maiphuong_vdts_48k-fhg": "HN - Mai Phương (Nữ Bắc, nhẹ nhàng)"},
+            DEFAULT_FALLBACK_VOICE_ZEROTTS="maichi",
+            DEFAULT_FALLBACK_VOICE_VIENEU="Minh Quân",
+            DEFAULT_FALLBACK_VOICE_VBEE="hn_female_maiphuong_vdts_48k-fhg",
+            audio_qa=lambda *args, **kwargs: {"ok": True, "problems": []},
+            format_audio_qa=lambda *args, **kwargs: "",
         ),
         "send_weekly_recommendations": _stub_module(
             "send_weekly_recommendations", build_recommendations_keyboard=lambda *args, **kwargs: {}
@@ -314,6 +328,148 @@ class TelegramQueueIntegrationTests(unittest.TestCase):
                 self.assertNotIn(job.id, reply)
                 self.assertNotIn("secret_job", reply)
                 self.assertNotIn("payload", reply)
+            store.close()
+
+    def test_unauthorized_user_commands_are_gated(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = SQLiteJobStore(Path(temp_dir) / "jobs.sqlite")
+            bot = _bare_bot(store)
+            bot.allowed_users = {42}
+            bot.default_chat_id = 999
+            replies = []
+            bot.send_message = lambda chat_id, text, **kwargs: replies.append(text)
+
+            for command in ("/ask điều gì?", "/quick sach", "/library", "/glossary sach"):
+                bot.handle_message({"chat": {"id": 123}, "from": {"id": 7}, "text": command})
+
+            self.assertEqual(len(replies), 4)
+            for reply in replies:
+                self.assertIn("chưa có quyền", reply)
+            store.close()
+
+    def test_unhandled_callback_is_answered(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = SQLiteJobStore(Path(temp_dir) / "jobs.sqlite")
+            bot = _bare_bot(store)
+            bot.allowed_users = {42}
+            bot.default_chat_id = 999
+            answers = []
+            bot.answer_callback_query = lambda qid, text=None, **kw: answers.append((qid, text))
+            bot.send_message = lambda *a, **kw: None
+
+            query = {
+                "id": "q1",
+                "from": {"id": 42},
+                "message": {"chat": {"id": 999}, "message_id": 1},
+                "data": "totally_unknown_button",
+            }
+            with contextlib.redirect_stderr(io.StringIO()):
+                bot.handle_callback_query(query)
+            self.assertEqual(len(answers), 1)
+            self.assertEqual(answers[0][0], "q1")
+            store.close()
+
+    def test_legacy_engine_button_opens_engine_menu(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = SQLiteJobStore(Path(temp_dir) / "jobs.sqlite")
+            bot = _bare_bot(store)
+            bot.allowed_users = {42}
+            bot.default_chat_id = 999
+            bot.settings = {"engine": "zerotts"}
+            answers, edits = [], []
+            bot.answer_callback_query = lambda qid, text=None, **kw: answers.append(qid)
+            bot.edit_message_text = lambda chat_id, msg_id, text, **kw: edits.append(kw)
+            bot.send_message = lambda *a, **kw: None
+
+            query = {
+                "id": "q2",
+                "from": {"id": 42},
+                "message": {"chat": {"id": 999}, "message_id": 5},
+                "data": "cmd_engine",
+            }
+            bot.handle_callback_query(query)
+            self.assertEqual(answers, ["q2"])
+            self.assertEqual(len(edits), 1)
+            buttons = [b["callback_data"] for row in edits[0]["reply_markup"]["inline_keyboard"] for b in row]
+            self.assertIn("set:engine:zerotts", buttons)
+            store.close()
+
+    def _settings_bot(self, store, settings):
+        bot = _bare_bot(store)
+        bot.allowed_users = {42}
+        bot.default_chat_id = 999
+        bot.settings = dict(settings)
+        bot._save_settings = lambda: None
+        return bot
+
+    def test_voice_from_other_engine_switches_engine_with_note(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = SQLiteJobStore(Path(temp_dir) / "jobs.sqlite")
+            bot = self._settings_bot(store, {"engine": "zerotts", "voice": "maichi"})
+            bot._voices_for_engine = staticmethod(
+                lambda e: {"zerotts": {"maichi": "x"}, "vieneu": {"Minh Quân": "y"}, "vbee": {}}[e]
+            )
+            note = bot._apply_voice_engine(voice="Minh Quân")
+            self.assertEqual(bot.settings["engine"], "vieneu")
+            self.assertEqual(bot.settings["voice"], "Minh Quân")
+            self.assertIn("đã chuyển engine", note)
+
+            # Đổi engine: giọng không hợp lệ → về giọng mặc định của engine mới
+            bot._apply_voice_engine(engine="zerotts")
+            self.assertEqual(bot.settings["voice"], "maichi")
+            store.close()
+
+    def test_set_callback_updates_setting_and_returns_to_hub(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = SQLiteJobStore(Path(temp_dir) / "jobs.sqlite")
+            bot = self._settings_bot(store, {"engine": "zerotts", "voice": "maichi", "podcast_speed": 1.15})
+            edits, answers = [], []
+            bot.answer_callback_query = lambda qid, text=None, **kw: answers.append(text)
+            bot.edit_message_text = lambda chat_id, msg_id, text, **kw: edits.append((text, kw))
+            query = {
+                "id": "q3",
+                "from": {"id": 42},
+                "message": {"chat": {"id": 999}, "message_id": 9},
+                "data": "set:speed:1.2",
+            }
+            bot.handle_callback_query(query)
+            self.assertEqual(bot.settings["podcast_speed"], 1.2)
+            self.assertIn("Cài đặt", edits[0][0])
+            buttons = [b["callback_data"] for row in edits[0][1]["reply_markup"]["inline_keyboard"] for b in row]
+            self.assertIn("nav:voice", buttons)
+
+            query["data"] = "set:model:not-a-model"
+            bot.handle_callback_query(query)
+            self.assertNotEqual(bot.settings.get("model"), "not-a-model")
+            store.close()
+
+    def test_ask_prompt_reply_becomes_ask_command(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = SQLiteJobStore(Path(temp_dir) / "jobs.sqlite")
+            bot = self._settings_bot(store, {})
+            sent = []
+            bot.send_message = lambda chat_id, text, **kw: sent.append(text)
+            seen = {}
+
+            class _LLM:
+                def __init__(self, model=None):
+                    pass
+
+                def complete(self, system, messages, **kw):
+                    seen["prompt"] = messages[0]["content"]
+                    return "trả lời"
+
+            with patch.object(bot_module, "LLMClient", _LLM, create=True), \
+                    patch("ebook_translator.core.llm.LLMClient", _LLM):
+                bot.handle_message({
+                    "chat": {"id": 999, "type": "supergroup"},
+                    "from": {"id": 42},
+                    "message_id": 11,
+                    "text": "Tác giả nói gì về thói quen dịch chuyển?",
+                    "reply_to_message": {"text": "💬 Câu hỏi về sách: Atomic_Habits.epub\nTrả lời tin nhắn này."},
+                })
+            self.assertIn("thói quen dịch chuyển", seen.get("prompt", ""))
+            self.assertTrue(any("trả lời" in t for t in sent))
             store.close()
 
     def test_job_view_exposes_delivery_state(self) -> None:
@@ -530,3 +686,44 @@ class TelegramOffsetTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CastConfirmationTests(unittest.TestCase):
+    def _cast(self):
+        return {
+            "title_vi": "Ra mắt <dots>",
+            "source": "audio",
+            "engine": "zerotts",
+            "speakers": [
+                {"id": "S1", "name": "Mark", "gender": "male", "role": "host"},
+                {"id": "S2", "name": "Priscilla", "gender": "female", "role": "guest"},
+                {"id": "S3", "name": "Trợ lý AI", "gender": "female", "role": "guest"},
+                {"id": "S4", "name": "Khán giả", "gender": "unknown", "role": "guest"},
+            ],
+            "talk_share": {"S1": 0.5, "S2": 0.4, "S3": 0.07, "S4": 0.03},
+            "voice_measured": ["S1", "S2"],
+            "samples": {"S1": "Chào mừng mọi người đến với Connect năm nay, một năm thật sự rất đặc biệt"},
+            "voice_map": {"S1": "giahuy", "S2": "baotrang", "S3": "kimoanh", "S4": "quangminh", "HOST": "maichi"},
+            "est_minutes": 3,
+            "n_episodes": 1,
+            "host_reader": "Mai Chi",
+            "dropped_backchannels": 2,
+        }
+
+    def test_summary_shows_share_sample_and_groups_minor_speakers(self) -> None:
+        bot = TelegramBookBot.__new__(TelegramBookBot)
+        text = bot._cast_summary_text(self._cast())
+        self.assertIn("nghe giọng thật", text)
+        self.assertIn("50% thời lượng", text)
+        self.assertIn("theo giọng", text)
+        self.assertIn("AI đoán", text)            # S3 không đo được giọng
+        self.assertIn("1 vai phụ", text)          # S4 < 5%
+        self.assertIn("Ra mắt &lt;dots&gt;", text)
+        self.assertIn("Đã bỏ 2 câu đệm", text)
+        self.assertIn("…", text)                  # câu mẫu dài bị cắt
+
+    def test_keyboard_skips_minor_speakers(self) -> None:
+        bot = TelegramBookBot.__new__(TelegramBookBot)
+        rows = bot._cast_keyboard("tok", self._cast())["inline_keyboard"]
+        data = [r[0]["callback_data"] for r in rows]
+        self.assertEqual(data, ["cast_v:tok_S1", "cast_v:tok_S2", "cast_v:tok_S3", "cast_go:tok", "cast_x:tok"])

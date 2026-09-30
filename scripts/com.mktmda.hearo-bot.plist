@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.mktmda.hearo-bot</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/zsh</string>
+        <string>/Users/mktmda/Projects/hearo/scripts/start_telegram_bot.sh</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>/Users/mktmda/Projects/hearo</string>
+
+    <!-- Chạy liên tục ngầm 24/7, tự bật lại nếu lỗi -->
+    <key>KeepAlive</key>
+    <true/>
+
+    <!-- Tự kích hoạt khi đăng nhập máy Mac -->
+    <key>RunAtLoad</key>
+    <true/>
+
+    <!-- Nhật ký chạy ngầm -->
+    <key>StandardOutPath</key>
+    <string>/Users/mktmda/Projects/hearo/logs/telegram_bot.stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/mktmda/Projects/hearo/logs/telegram_bot.stderr.log</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PYTHONUNBUFFERED</key>
+        <string>1</string>
+        <key>PATH</key>
+        <string>/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin</string>
+        <key>PODCAST_SERVER_BASE_URL</key>
+        <string>https://podcast.homnayai.com</string>
+    </dict>
+</dict>
+</plist>

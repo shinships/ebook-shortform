@@ -96,6 +96,16 @@ VBEE_APP_ID="your_vbee_app_id"
 VBEE_APP_NAME="ebook-short"
 VBEE_TOKEN="your_vbee_jwt_token"
 VBEE_VOICE="hn_female_maiphuong_vdts_48k-fhg"
+# VBEE_CALLBACK_URL="https://your-domain/vbee-callback"  # Tùy chọn: bot tự poll kết quả nên không bắt buộc
+
+# Hậu kỳ audio podcast (mọi engine): highpass 60Hz + loudnorm 2 pass về -16 LUFS / -1.5 dBTP, MP3 mono 48kHz
+# PODCAST_BITRATE="96"     # kbps, mặc định 96 (tập 40 phút vẫn dưới giới hạn 45MB của Telegram)
+
+# Podcast YouTube nhiều người nói: nhận người nói theo giọng thật (sherpa-onnx, CPU)
+# HEARO_DIARIZATION="auto"           # "off" để quay về phân vai từ chữ
+# HEARO_DIARIZATION_THRESHOLD="0.5"  # lớn hơn → gộp giọng mạnh hơn (ít người nói hơn)
+# HEARO_DIARIZATION_MODELS="~/.cache/hearo/diarization"   # nơi lưu model (~33 MB, tự tải lần đầu)
+# WHISPER_MODEL="small.en"           # model phiên âm khi video không có phụ đề / bị 429
 ```
 
 Các biến AICoworker ở trên cần được export vào environment của process; ứng
@@ -119,7 +129,48 @@ không retry lỗi 4xx cố định như authentication hoặc bad request. Nế
 
 ---
 
-## Sử dụng
+## Chạy độc lập cho cá nhân (Personal / Standalone Mode)
+
+Dự án hoạt động hoàn toàn độc lập và tự chủ (self-contained), phục vụ nhu cầu đọc, dịch và học sâu cá nhân mà không phụ thuộc vào bất kỳ hệ thống phân phối hay quy trình xuất bản thương mại bên ngoài nào:
+
+```
+ebook-shortform/
+├── inbox/               ← Thả sách tiếng Anh (.epub, .pdf) cần đọc vào đây
+├── output/              ← Sách tóm tắt Shortform (*_short.epub), bản dịch (*.vi.epub)
+│   ├── originals/       ← Lưu trữ bản gốc sau khi xử lý
+│   └── podcasts/        ← File Podcast audio MP3 (nghe offline hoặc trên điện thoại)
+├── covers/              ← Ảnh bìa sách tùy chọn (.jpg, .png)
+└── logs/                ← Nhật ký xử lý theo ngày
+```
+
+### Bộ lệnh tiện ích cá nhân (`./run.sh`):
+
+Script `./run.sh` tự động nhận diện virtualenv, nạp `.env` và cung cấp cú pháp rút gọn tiện lợi:
+
+```bash
+# 1. Kiểm tra trạng thái hệ thống, API keys và hàng đợi sách
+./run.sh status
+
+# 2. Tóm tắt chuyên sâu kiểu Shortform 1 cuốn sách
+./run.sh summarize sach.epub
+./run.sh summarize sach.pdf --max-lessons 2    # Tóm tắt thử 2 bài đầu
+
+# 3. Dịch toàn văn 1 cuốn sách sang tiếng Việt
+./run.sh translate sach.epub
+
+# 4. Tạo Audio Podcast MP3 giọng tiếng Việt 48kHz từ sách tóm tắt
+./run.sh podcast output/sach_short.epub --voice maichi
+
+# 5. Xuất sách tóm tắt EPUB ra file Markdown (.md) cho Obsidian / Notion
+./run.sh md output/sach_short.epub
+
+# 6. Tự động xử lý hàng loạt mọi sách trong inbox/ đưa vào output/
+./run.sh inbox
+```
+
+---
+
+## Chi tiết các công cụ CLI cốt lõi
 
 ### 1. Dịch Ebook (`ebook-translate`)
 
@@ -151,16 +202,16 @@ Biến một cuốn sách dày cộp thành bộ microlearning chuyên sâu:
 
 ```bash
 ebook-summarize sach.epub
-# -> Tạo sach_short.epub và sach_short.analysis.json
+# -> Tạo sach_short.epub, sach_short.analysis.json và sach_short.brief.json (tóm tắt 1 trang cho bot /quick)
 ```
 
 #### Cấu trúc một cuốn sách tóm tắt Shortform:
 1. **"Về cuốn sách này"**: Giới thiệu bối cảnh tác phẩm + **Tóm tắt 1 trang** (nắm toàn cảnh trước khi học từng bài).
-2. **Các bài học chuyên sâu** (2.400–4.000 từ / bài, đọc trong 15–25 phút):
+2. **Các bài học chuyên sâu** (độ dài tỉ lệ với nguồn: ~0,4 từ Việt / từ gốc, trong khoảng 900–4.000 từ / bài). Mỗi bài biết "bản đồ" cả cuốn sách và các ý của bài trước để tránh lặp; số liệu / tên riêng không có trong nguồn bị phát hiện và sửa một lượt:
    - **Vì sao phần này quan trọng**: Đặt vấn đề và tính cấp thiết.
    - **Cơ chế hoạt động & Case studies**: Phân tích cặn kẽ logic vận hành, số liệu, bài học thực tế từ sách gốc.
    - **Góc nhìn thêm (Commentary)**: Hộp bình luận mở rộng, đối chiếu kiến thức của tác giả với các trường phái/tác phẩm kinh điển khác hoặc góc nhìn thị trường hiện đại.
-   - **Giới hạn giả định & Phản biện (Assumptions & Limits)**: Những bối cảnh mà lời khuyên của tác giả có thể không còn phù hợp.
+   - **Giới hạn giả định & Phản biện (Assumptions & Limits)**: Những bối cảnh mà lời khuyên của tác giả có thể không còn phù hợp (chỉ viết khi có điều thực chất).
    - **Điểm cốt lõi**: Tóm tắt 3-5 ý đắt giá nhất.
    - **Bài tập thực hành**: 2–3 câu hỏi tự vấn phản tư + 1 hành động hành vi có thể làm ngay.
 3. **"Tổng kết"**: Xâu chuỗi toàn bộ cuốn sách thành một hệ thống tư duy mạch lạc.
@@ -169,6 +220,13 @@ ebook-summarize sach.epub
 ```bash
 ebook-summarize sach.epub --max-lessons 2 --keep-workdir
 ```
+
+#### Đo chất lượng trước/sau khi đổi prompt:
+```bash
+python scripts/eval_summary.py sach.epub output/sach_short.epub --out eval/sach.json
+python scripts/eval_summary.py sach.epub output/sach_short.epub --judge   # thêm chấm điểm bằng LLM
+```
+Báo cáo gồm: tỉ lệ số liệu / tên riêng không bám nguồn, tỉ lệ độ dài, số "Điểm chính" trùng nhau giữa các bài và số cụm sáo rỗng.
 
 ---
 
@@ -219,24 +277,23 @@ python scripts/send_to_telegram.py output/sach_short.epub \
 
 Dịch vụ chạy ngầm 24/7 trên macOS biến Telegram (`@ebookshort_bot`) thành **Trung tâm Tiếp nhận, Dịch thuật Toàn văn & Tóm tắt Sách Chuyên sâu kiểu Shortform**:
 
-- 📥 **Menu Tương Tác 1-Chạm (Inline Keyboard)**: Khi gửi file `.epub` hoặc `.pdf` (dưới 20 MB) từ điện thoại/iPad, bot tự động phản hồi menu nút bấm trực quan để bạn chạm chọn ngay:
-  - `⚡ Tóm tắt Shortform (3–5p)`: Luận đề cốt lõi, 3 trụ cột tư duy, Shortform Notes & Bảng Heuristics.
-  - `📖 Dịch toàn bộ sách (~20p)`: Dịch toàn văn sang tiếng Việt chuẩn xác, bảo toàn layout, ảnh bìa & hệ thống glossary.
-  - `🚀 Cả Dịch & Tóm tắt`: Xuất bản cả 2 ấn phẩm EPUB hoàn chỉnh.
-  - `👁️ Đọc thử 1 chương`: Dịch mẫu chương đầu để kiểm tra chất lượng văn phong trước khi dịch cả cuốn.
-- ⚡ **Instant 1-Page Brief**: Đọc ngay bản tóm tắt điều hành (Executive Brief) trực tiếp trong tin nhắn chat mà không cần mở ứng dụng đọc sách.
-- 💬 **Hệ Thống Lệnh Điều Khiển Toàn Diện (Gõ `/` để hiện menu gợi ý)**:
-  - `/menu` — Hiển thị Menu & Hướng dẫn sử dụng chi tiết.
-  - `/library` hoặc `/books` — Thư viện sách cá nhân đã xử lý (xem danh mục & tải lại file ngay).
-  - `/translate` hoặc `/dich` — Dịch toàn văn (hỗ trợ Reply tin nhắn file sách).
-  - `/summarize` hoặc `/tomtat` — Tóm tắt chuyên sâu (hỗ trợ Reply tin nhắn file sách).
-  - `/quick <tên sách>` — Đọc ngay bản tóm tắt 1 trang trong tin nhắn.
-  - `/glossary <tên sách>` — Tra cứu bảng thuật ngữ song ngữ Anh - Việt được chuẩn hóa.
-  - `/ask <câu hỏi>` — Reply file sách và hỏi đáp phản biện với nội dung cuốn sách.
-  - `/mode` — Cài đặt chế độ xử lý mặc định (`ask`, `summarize`, `translate`, `both`).
-  - `/model` — Chuyển đổi mô hình AI (`gemini-3.7-flash` hoặc `gemini-2.5-pro`).
-  - `/status` — Kiểm tra hàng đợi, model đang dùng và thống kê thư viện.
-  - `/help` — Trợ giúp nhanh cách gửi sách và các mẹo sử dụng.
+- 📥 **Menu 1-chạm theo loại nội dung** (nhãn thống nhất: 📘 tóm tắt chữ · 🎧 audio · 📖 dịch):
+  - **Sách gốc** `.epub`/`.pdf`: `📘 Tóm tắt Shortform` · `🎧 Podcast nhanh ~10'` · `🎧 Podcast chuyên sâu ~25'` · `📖 Dịch toàn văn` · `➕ Tuỳ chọn khác` (Dịch + Tóm tắt, Đọc thử 1 chương). Podcast sách được dựng từ bản tóm tắt Shortform.
+  - **Sách đã xử lý** (`_short`, `.vi`): podcast nhanh / chuyên sâu, `📘 Tóm tắt 1 trang`, `💬 Hỏi đáp` (mở ô nhập câu hỏi).
+  - **Link YouTube**: `🎧 Nghe bản dịch đầy đủ` (đổi giọng theo người nói + phản biện cuối tập, có chapter), `🎧 Podcast tóm tắt`, `📖 Bản dịch chữ`, `📑 Chọn chương`.
+  - **Link bài báo**: `🎧 Nghe toàn văn`, `🎧 Podcast tóm tắt`, `📖 Bản dịch chữ`.
+  - Có thể gõ kèm caption / reply bằng chữ (“tóm tắt”, “dịch”, “podcast chuyên sâu”, “đọc thử”...) để bỏ qua menu.
+- 💬 **8 lệnh chính** (gõ `/` để hiện gợi ý):
+  - `/menu` — Card trạng thái + nút tới Thư viện, Gợi ý sách, Apple Podcasts, Cài đặt, Trạng thái.
+  - `/library` — Thư viện sách đã xử lý, bấm để nhận lại file EPUB (có phân trang).
+  - `/quick <tên sách>` — Tóm tắt 1 trang ngay trong chat.
+  - `/ask <câu hỏi>` — Hỏi đáp về sách (reply vào file, hoặc bấm `💬 Hỏi đáp`).
+  - `/recommend` — Gợi ý sách tuần này (có nút mở danh sách muốn đọc).
+  - `/rss` — Link RSS riêng cho Apple Podcasts / CarPlay.
+  - `/settings` — Một màn hình cho giọng đọc, engine, tốc độ, model, chế độ khi nhận file, cắt quảng cáo.
+  - `/status` — Hàng đợi và thống kê thư viện.
+  - Lệnh quản trị (`/jobs`, `/job`, `/retry`, `/review`, `/cancel`, `/heal`, `/heallog`, `/cover`...) chỉ hiện trong chat riêng của admin. Lệnh cũ (`/voice`, `/engine`, `/speed`, `/model`, `/mode`, `/translate`, `/summarize`, `/podcast`...) vẫn dùng được.
+- 🎧 **Chất lượng audio**: mỗi file gửi đi kèm dòng kiểm tra `⏱ thời lượng · LUFS` (cảnh báo nếu thời lượng lệch nhiều so với kịch bản hoặc có khoảng lặng dài). Tập podcast đầy đủ có chapter (Giới thiệu · Nội dung gốc · Phản biện) hiện trong Apple Podcasts, và show notes RSS có ý chính + mốc chương.
 - 📢 **Tự động đồng bộ 2 chiều**: Xuất bản phẩm hoàn tất đều được gửi về chat riêng của người gửi và gửi bản sao tới nhóm thảo luận. Đồng thời, bot tự động theo dõi thư mục `output/` để thông báo khi có file mới được biên soạn từ máy Mac.
 
 ```bash
@@ -263,7 +320,7 @@ Quy trình tự động hóa sản xuất nội dung âm thanh từ sách tóm t
    - **Độ chính xác vượt trội**: WER chỉ **1.03%** (thấp hơn 4 lần so với các mô hình trước), tự động chuẩn hóa ngày tháng, giờ giấc, số tiền, từ viết tắt và đọc từ tiếng Anh mượt mà (code-switching).
    - **8 giọng đọc tuyển chọn 48kHz**: Phủ đầy đủ các tông giọng (Mai Chi, Bảo Trang, Kim Oanh, Hà My, Gia Huy, Hữu Đức, Quang Minh, Tiến Đạt).
    - **Cơ chế fallback thông minh**: Tự động chuyển tiếp linh hoạt giữa ZeroTTS ↔ VieNeu-TTS ↔ Vbee Cloud API.
-3. **Phân phối tức thì**: Tự động xuất file MP3 chuẩn 192kbps 48kHz (kèm tùy biến tốc độ `atempo`), lưu trữ vào `output/podcasts/` và tùy chọn đẩy thẳng lên kênh/topic Telegram.
+3. **Phân phối tức thì**: Xuất MP3 mono 48kHz (mặc định 96kbps, đổi bằng `PODCAST_BITRATE`), chuẩn hoá âm lượng -16 LUFS, lưu vào `output/podcasts/` và tùy chọn đẩy thẳng lên kênh/topic Telegram. Tài liệu dài được cô đọng theo từng phần (không cắt bỏ phần giữa), kịch bản bị lệch độ dài hoặc dính cụm sáo rỗng được sửa một lượt.
 
 #### Cách sử dụng từ dòng lệnh:
 
@@ -315,6 +372,27 @@ python scripts/generate_podcast.py output/Remote_Office_Not_Required_short.epub 
 | **Ngọc Huyền** | Nữ - Miền Bắc | Tự nhiên, phong cách talkshow/podcast thanh lịch |
 | **Thục Đoan** | Nữ - Miền Nam | Kể chuyện dịu dàng, êm ái miền Nam |
 | **Quang Sơn** | Nam - Miền Trung (Huế) | Tự nhiên, truyền cảm âm sắc miền Trung |
+
+#### Podcast YouTube nhiều người nói (`scripts/make_yt_full_podcast.py`, nút "🎧 Nghe bản dịch đầy đủ")
+
+Đọc trọn nội dung video bằng nhiều giọng, mỗi người nói một giọng, cuối tập có phần phản biện:
+
+1. **Transcript có mốc thời gian**: phụ đề YouTube (mốc từng từ với auto-caption), hoặc Whisper khi video không có phụ đề / YouTube trả 429.
+2. **Nhận người nói theo giọng thật**: tải audio, tách người nói bằng sherpa-onnx (pyannote segmentation + WeSpeaker), đo cao độ để biết giọng nam/nữ và tách cụm giọng bị lẫn nam/nữ (hay gặp khi có nhạc nền hoặc giọng AI). Nhận giọng mất khoảng 6 phút cho mỗi giờ audio và được cache trong `processing/diarization/`. Lỗi thì tự quay về phân vai từ chữ (dấu `>>` của phụ đề hoặc LLM, với danh sách vai dựng trước để mã người nói không đổi giữa các đoạn).
+3. **Bỏ câu đệm** ("Yeah.", "Right.") chen giữa lượt dài của cùng một người.
+4. **Dịch kiểu văn nói**: không chèn thuật ngữ tiếng Anh trong ngoặc, xưng hô theo bảng vai (giới tính, vai trò), giữ chính tả tên riêng thống nhất giữa các đoạn.
+5. **Dàn giọng**: người nói nhiều nhận giọng riêng trước; khi hết giọng (ZeroTTS có 4 giọng mỗi giới), vai phụ dùng lại giọng không trùng với lượt kề; giọng dẫn luôn khác mọi giọng nội dung. Khoảng nghỉ giữa các lượt thay đổi theo nhịp đối đáp.
+6. **Phản biện tỉ lệ với nội dung** (khoảng 25% độ dài, 800–3.500 ký tự); chapter theo chương YouTube nếu có; show notes liệt kê người nói → giọng.
+
+```bash
+# Xem trước dàn vai và bản dịch mẫu, không TTS
+python scripts/make_yt_full_podcast.py --url "https://www.youtube.com/watch?v=..." --chapter "" --dry-run --no-telegram
+
+# Chỉ định giọng thủ công (mặc định tự chọn theo giới tính)
+python scripts/make_yt_full_podcast.py --url "..." --chapter "3-5" --speaker-voice "S1=giahuy,S2=baotrang" --narrator-voice maichi --engine zerotts
+```
+
+Trên Telegram, màn hình "Xác nhận dàn giọng" hiện % thời lượng nói, câu mẫu đầu tiên và giới tính (đo từ giọng hay AI đoán) của từng vai để bạn soát trước khi render.
 
 ---
 

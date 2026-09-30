@@ -90,10 +90,12 @@ def main(argv: list[str] | None = None) -> None:
 
     # ---- [2] Phan tich sach ----
     analysis_path = Path(args.analysis) if args.analysis else output_path.with_suffix(".analysis.json")
-    if analysis_path.exists():
-        analysis = BookAnalysis.load(analysis_path)
+    analysis = BookAnalysis.load(analysis_path) if analysis_path.exists() else None
+    if analysis is not None and not analysis.is_empty:
         print(f"Dùng analysis có sẵn: {analysis_path}")
     else:
+        if analysis is not None:
+            print(f"Analysis có sẵn bị rỗng (lần trước LLM lỗi), phân tích lại: {analysis_path}")
         print("Đang phân tích sách (bối cảnh + phân loại chương)...")
         analysis = analyze_book(book, llm)
         analysis.save(analysis_path)
@@ -117,7 +119,8 @@ def main(argv: list[str] | None = None) -> None:
     cache = TranslationCache(workdir)
     try:
         summary = summarize_book(
-            book, llm, analysis, plans, cache, max_lessons=args.max_lessons
+            book, llm, analysis, plans, cache, max_lessons=args.max_lessons,
+            brief_path=output_path.with_suffix(".brief.json"),
         )
     except KeyboardInterrupt:
         sys.exit(

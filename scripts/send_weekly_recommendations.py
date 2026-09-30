@@ -52,7 +52,7 @@ def build_recommendations_keyboard(issue: dict[str, Any]) -> dict[str, Any]:
         # Rút ngắn ID nếu quá dài để vừa giới hạn 64 bytes của Telegram callback_data
         short_id = b_id[:35]
         row = [
-            {"text": f"⚡ Tóm tắt #{i}", "callback_data": f"rec:brief:{short_id}"},
+            {"text": f"📘 Tóm tắt #{i}", "callback_data": f"rec:brief:{short_id}"},
             {"text": f"📌 Lưu #{i}", "callback_data": f"rec:wish:{short_id}"},
         ]
         keyboard.append(row)
@@ -72,6 +72,7 @@ def build_recommendations_keyboard(issue: dict[str, Any]) -> dict[str, Any]:
         {"text": "🔄 Đổi bộ khác", "callback_data": "rec:refresh"},
     ]
     keyboard.append(utility_row)
+    keyboard.append([{"text": "📌 Danh sách muốn đọc", "callback_data": "nav:wishlist"}])
 
     return {"inline_keyboard": keyboard}
 

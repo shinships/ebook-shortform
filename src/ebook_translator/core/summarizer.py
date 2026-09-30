@@ -25,13 +25,19 @@ from bs4 import BeautifulSoup
 
 from ebook_translator.core.cache import TranslationCache
 from ebook_translator.core.glossary import _parse_json
-from ebook_translator.core.llm import LLMClient
+from ebook_translator.core.llm import LLMClient, LLMTruncatedError
 from ebook_translator.core.segmenter import split_html
 from ebook_translator.models import Book, Chapter
 from ebook_translator.writers.epub_writer import DEFAULT_CSS
 
-PROMPT_VERSION = "sf-v2"  # doi prompt thi bump de invalidate cache bai hoc
-WORDS_MIN, WORDS_MAX = 2400, 4000  # tu tieng Viet moi bai ~ 15-25 phut doc
+PROMPT_VERSION = "sf-v3"  # doi prompt thi bump de invalidate cache bai hoc
+SUMMARY_TEMPERATURE = 0.3  # tom tat can bam nguon, it "sang tao"
+# Do dai bai hoc ti le voi nguon: truoc day moi bai bi ep 2400-4000 tu ke ca khi
+# nguon chi ~1500 tu, nen model phai don chu / bia them vi du.
+LESSON_WORDS_RATIO = 0.4  # tu tieng Viet (am tiet) tren moi tu nguon tieng Anh
+LESSON_WORDS_FLOOR, LESSON_WORDS_CEIL = 900, 4000
+WORDS_MIN, WORDS_MAX = 3000, LESSON_WORDS_CEIL  # khoang mac dinh khi khong biet do dai nguon
+GROUNDING_MIN_NUMBER = 13  # so nho (3 buoc, 5 nam...) qua pho bien de kiem
 READ_WPM = 160  # toc do doc tham tieng Viet, dung cho badge thoi gian
 MERGE_BELOW_WORDS = 1500  # nhom chuong nguon nho hon nguong nay thi gop tiep
 MERGED_SOURCE_CAP = 15_000  # tran so tu nguon cua mot nhom gop
@@ -114,30 +120,42 @@ WRITING STYLE:
 - EXCEPTION — the "commentary" field of a section: there you MAY draw on
   widely-established outside knowledge (other well-known books, famous studies,
   common counterarguments) to add context, comparison, or critique. Name the
-  book/researcher when you reference one. Only include commentary when you have
-  something genuinely valuable; otherwise leave it empty. Never mix outside
-  knowledge into any other field.
+  book/researcher when you reference one, and only reference works you are
+  certain exist. NEVER invent statistics, study results, or quotes — describe
+  an outside idea qualitatively if you are not sure of the exact figures.
+  Only include commentary when you have something genuinely valuable;
+  otherwise leave it empty. Never mix outside knowledge into any other field.
+- Keep numbers, names, and quotes exactly as in the source material.
 - If the source references figures/charts, describe their point in words.
 - Keep tone and structure consistent across all lessons of the book.
 """
 
 NOTES_PROMPT = """\
 Extract detailed notes in Vietnamese from the following part of the chapter.
-Capture: key arguments, examples, stories, data points, memorable quotes.
+Capture: key arguments (and the reasoning behind them), examples, stories,
+data points, memorable quotes.
 Write plain-text bullet lines ("- ..."), no commentary, no markdown headings.
 Be thorough — these notes are the ONLY thing the summary writer will see.
-
+Fidelity rules:
+- Keep every number, date, name, organisation and study EXACTLY as written.
+- Keep memorable quotes verbatim in the ORIGINAL language inside "double quotes",
+  followed by a short Vietnamese gloss.
+{prev_notes_block}
 Part of chapter "{chapter_title}":
 
 {chunk}"""
 
 LESSON_PROMPT = """\
 Write lesson {index}/{total} of the guide. It covers this part of the book: {chapter_titles}.
+
+Map of the whole guide (for orientation only):
+{book_map}
 {prev_lesson_line}
 CRITICAL SCOPE RULE: base this lesson ONLY on the source material below. Do not write about
 principles, chapters, or examples from elsewhere in the book, even if you recall them — the
 source material below defines the entire scope of this lesson. Ignore any chapter numbering
-you may recall from the book; it does not map to this lesson.
+you may recall from the book; it does not map to this lesson. When an idea is developed in
+another lesson of the map, you may point to it briefly as "(xem Bài N)" instead of explaining it.
 
 Source material:
 {source}
@@ -153,7 +171,7 @@ Return ONLY valid JSON (no markdown fence) with EXACTLY this shape:
     "commentary": "<TÙY CHỌN — 1-2 đoạn <p>: đối chiếu với nghiên cứu/sách khác, phản biện, hoặc bối cảnh bổ sung từ kiến thức NGOÀI cuốn sách (nêu rõ nguồn tham chiếu). Để chuỗi rỗng nếu không có gì thật sự đáng nói.>"
   }}],
   "key_insights": ["<ý chính cô đọng, 1-2 câu tiếng Việt>", "..."],
-  "assumptions_limits": "<BẮT BUỘC — 1 đoạn <p> HTML (2-4 câu): bối cảnh/giả định ngầm mà tác giả coi là hiển nhiên (thời đại, thị trường, loại người/tổ chức mà lập luận này dựa vào), và khi nào lời khuyên trong bài KHÔNG áp dụng được hoặc cần thận trọng. Đây là ý kiến đánh giá của bạn (người viết guide), không phải ý tác giả — được phép dùng kiến thức ngoài sách.>",
+  "assumptions_limits": "<TÙY CHỌN — 1 đoạn <p> HTML (2-4 câu): bối cảnh/giả định ngầm mà tác giả coi là hiển nhiên (thời đại, thị trường, loại người/tổ chức mà lập luận này dựa vào), và khi nào lời khuyên trong bài KHÔNG áp dụng được hoặc cần thận trọng. Đây là ý kiến đánh giá của bạn (người viết guide), không phải ý tác giả — được phép dùng kiến thức ngoài sách. Để chuỗi rỗng nếu không có giới hạn thực chất; đừng viết cho có.>",
   "exercises": ["<câu hỏi tự vấn giúp người đọc soi ý tưởng vào đời sống/công việc của chính mình>", "..."],
   "action": "<1 đoạn <p> HTML: MỘT hành động cụ thể người đọc có thể làm ngay hôm nay từ bài học này>"
 }}
@@ -173,7 +191,8 @@ Core themes: {themes}
 The guide contains these lessons:
 {lesson_titles}
 
-Key insights collected from all lessons (use these to write the one-page summary):
+Key insights and the author's line of reasoning, collected from all lessons
+(use these to write the one-page summary):
 {insights_block}
 
 Return ONLY valid JSON (no markdown fence):
@@ -210,6 +229,11 @@ class BookAnalysis:
     themes: list[str] = field(default_factory=list)
     title_vi: str = ""
     chapter_roles: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def is_empty(self) -> bool:
+        """True khi LLM phan tich that bai (khong co boi canh lan chu de)."""
+        return not self.book_context.strip() and not self.themes
 
     @property
     def version(self) -> str:
@@ -273,7 +297,7 @@ def analyze_book(book: Book, llm: LLMClient) -> BookAnalysis:
     budget = 50_000
     for chap in book.chapters:
         text = _plain_text(chap.html)
-        excerpt = text[:600].replace("\n", " ")
+        excerpt = _spread_excerpt(text).replace("\n", " ")
         line = f"{chap.id} | {chap.title or '(không tiêu đề)'} | {_word_count(text)} từ | {excerpt}"
         if budget - len(line) < 0:
             excerpt = ""
@@ -281,21 +305,19 @@ def analyze_book(book: Book, llm: LLMClient) -> BookAnalysis:
         lines.append(line)
         budget -= len(line)
 
-    raw = llm.complete(
-        system="You are a professional book-summary planner.",
-        messages=[
-            {
-                "role": "user",
-                "content": ANALYSIS_PROMPT.format(
-                    title=book.title,
-                    author=book.author or "unknown",
-                    chapter_lines="\n".join(lines),
-                ),
-            }
-        ],
-        max_tokens=4000,
+    prompt = ANALYSIS_PROMPT.format(
+        title=book.title,
+        author=book.author or "unknown",
+        chapter_lines="\n".join(lines),
     )
-    data = _parse_json(raw) or {}
+    data = _complete_json_section(
+        llm,
+        system="You are a professional book-summary planner.",
+        prompt=prompt,
+        required=("book_context", "themes"),
+        max_tokens=8000,
+        label="phân tích sách",
+    )
     analysis = BookAnalysis(
         book_context=str(data.get("book_context", "")),
         audience=str(data.get("audience", "")),
@@ -305,6 +327,15 @@ def analyze_book(book: Book, llm: LLMClient) -> BookAnalysis:
     )
     _apply_role_safety_net(book, analysis)
     return analysis
+
+
+def _spread_excerpt(text: str, head: int = 350, mid: int = 150, tail: int = 150) -> str:
+    """Trich dau + giua + cuoi chuong: 600 ky tu dau chi cho thay phan mo bai,
+    nen boi canh/chu de cua ca cuon sach chu yeu la kien thuc co san cua model."""
+    if len(text) <= head + mid + tail:
+        return text
+    m = len(text) // 2
+    return f"{text[:head]} … {text[m - mid // 2:m + mid // 2]} … {text[-tail:]}"
 
 
 def _apply_role_safety_net(book: Book, analysis: BookAnalysis) -> None:
@@ -447,8 +478,13 @@ def summarize_book(
     plans: list[LessonPlan],
     cache: TranslationCache,
     max_lessons: int | None = None,
+    brief_path: str | Path | None = None,
 ) -> Book:
-    """Sinh toan bo bai hoc + overview + recap, tra ve Book tom tat."""
+    """Sinh toan bo bai hoc + overview + recap, tra ve Book tom tat.
+
+    brief_path: neu co, ghi ban "tom tat 1 trang" dang JSON de bot Telegram
+    (/quick) hien noi dung that thay vi chi boi canh trong analysis.json.
+    """
     system = LESSON_SYSTEM.format(
         title=book.title,
         author=book.author or "unknown",
@@ -461,8 +497,9 @@ def summarize_book(
 
     selected = plans if max_lessons is None else plans[:max_lessons]
     total = len(plans)
+    book_map = _book_map(plans, by_id)
     lessons: list[dict] = []
-    prev_gist = ""
+    prev_context = ""
     for plan in selected:
         print(
             f"Bài {plan.index}/{total} ({plan.source_title}) — "
@@ -470,14 +507,17 @@ def summarize_book(
             flush=True,
         )
         source = _build_source(plan, by_id, llm, cache, version)
-        key = TranslationCache.key(f"lesson:{plan.index}:{source}", llm.model, version)
+        prompt = _lesson_prompt(plan, total, source, prev_context, book_map, by_id)
+        # Khoa = toan bo prompt: cache chi trung khi dau vao that su giong nhau
+        # (ke ca ban do sach va boi canh bai truoc).
+        key = TranslationCache.key(f"lesson:{prompt}", llm.model, version)
         cached = cache.get(key)
         if cached is None:
             from ebook_translator.core.llm import GOOGLE_AI_FALLBACK_MODELS
             for alt_m in GOOGLE_AI_FALLBACK_MODELS:
                 if alt_m == llm.model:
                     continue
-                alt_k = TranslationCache.key(f"lesson:{plan.index}:{source}", alt_m, version)
+                alt_k = TranslationCache.key(f"lesson:{prompt}", alt_m, version)
                 cached = cache.get(alt_k)
                 if cached is not None:
                     cache.put(key, cached)
@@ -485,17 +525,27 @@ def summarize_book(
         if cached is not None:
             lesson = json.loads(cached)
         else:
-            lesson = _generate_lesson(llm, system, plan, total, source, prev_gist, by_id)
+            words_min, words_max = lesson_word_range(plan.source_words)
+            lesson = _generate_lesson(llm, system, plan, prompt, words_min, words_max)
+            lesson = _ground_lesson(llm, system, prompt, lesson, source, plan.index, words_min, words_max)
             cache.put(key, json.dumps(lesson, ensure_ascii=False))
         lessons.append(lesson)
-        prev_gist = f"{lesson['title']}: {lesson['key_insights'][0]}" if lesson["key_insights"] else lesson["title"]
+        prev_context = _prev_lesson_context(plan.index, lesson)
 
     chapters: list[Chapter] = []
     partial = max_lessons is not None and max_lessons < total
 
     # bai mo dau + tong ket chi sinh khi chay du (khong o che do test)
+    brief: dict = {
+        "title_vi": analysis.title_vi or book.title,
+        "author": book.author,
+        "lessons": [
+            {"title": les["title"], "key_insight": (les["key_insights"] or [""])[0]}
+            for les in lessons
+        ],
+    }
     if not partial:
-        overview_html = _generate_overview(llm, book, analysis, lessons, cache, version)
+        overview_html = _generate_overview(llm, book, analysis, lessons, cache, version, brief)
         chapters.append(Chapter(id="bai_0000", title="Về cuốn sách này", html=overview_html, order=0))
 
     for k, (plan, lesson) in enumerate(zip(selected, lessons), start=1):
@@ -508,6 +558,9 @@ def summarize_book(
         recap_html = _generate_recap(llm, book, lessons, cache, version)
         k = len(chapters)
         chapters.append(Chapter(id=f"bai_{k:04d}", title="Tổng kết", html=recap_html, order=k))
+
+    if brief_path and brief.get("one_page_summary"):
+        Path(brief_path).write_text(json.dumps(brief, ensure_ascii=False, indent=2), encoding="utf-8")
 
     title_vi = analysis.title_vi or book.title
     cover = [img for img in book.images if img.is_cover]
@@ -548,11 +601,17 @@ def _build_source(
     # map-reduce: trich notes tung chunk (cache tung chunk)
     notes_parts: list[str] = []
     chunks = split_html(html, max_tokens=6000)
+    prev_tail = ""
     for ki, chunk in enumerate(chunks, start=1):
         chunk_text = _plain_text(chunk)
         if not chunk_text.strip():
             continue
-        key = TranslationCache.key(f"notes:{chunk_text}", llm.model, version)
+        # Vai dong notes cuoi cua chunk truoc giup giu mach lap luan qua ranh gioi chunk.
+        prev_block = (
+            f"\nContext — last notes from the previous part (do not repeat them):\n{prev_tail}\n"
+            if prev_tail else ""
+        )
+        key = TranslationCache.key(f"notes:{prev_tail}:{chunk_text}", llm.model, version)
         notes = cache.get(key)
         if notes is None:
             print(f"  trích notes chunk {ki}/{len(chunks)}...", flush=True)
@@ -561,16 +620,61 @@ def _build_source(
                 messages=[
                     {
                         "role": "user",
-                        "content": NOTES_PROMPT.format(chapter_title=title, chunk=chunk_text),
+                        "content": NOTES_PROMPT.format(
+                            chapter_title=title, chunk=chunk_text, prev_notes_block=prev_block,
+                        ),
                     }
                 ],
                 max_tokens=4000,
+                temperature=SUMMARY_TEMPERATURE,
             ).strip()
             cache.put(key, notes)
         notes_parts.append(notes)
+        prev_tail = "\n".join([ln for ln in notes.splitlines() if ln.strip()][-3:])
     return (
         "Detailed notes extracted from the full chapter text "
         "(use ONLY this material):\n" + "\n".join(notes_parts)
+    )
+
+
+def lesson_word_range(source_words: int) -> tuple[int, int]:
+    """Khoang do dai (tu tieng Viet) cho mot bai, ti le voi so tu nguon."""
+    if source_words <= 0:
+        return WORDS_MIN, WORDS_MAX
+    target = min(LESSON_WORDS_CEIL, max(LESSON_WORDS_FLOOR, round(source_words * LESSON_WORDS_RATIO)))
+    return round(target * 0.75), target
+
+
+def _book_map(plans: list[LessonPlan], by_id: dict[str, Chapter]) -> str:
+    return "\n".join(f"- Bài {p.index}: {_prompt_titles(p, by_id)}" for p in plans)
+
+
+def _prev_lesson_context(index: int, lesson: dict) -> str:
+    insights = "\n".join(f"  - {x}" for x in lesson.get("key_insights", []))
+    return (
+        f"The previous lesson (Bài {index}: {lesson.get('title', '')}) already made these points — "
+        f"build on them, do not repeat them:\n{insights}\n"
+    )
+
+
+def _lesson_prompt(
+    plan: LessonPlan,
+    total: int,
+    source: str,
+    prev_context: str,
+    book_map: str,
+    by_id: dict[str, Chapter],
+) -> str:
+    words_min, words_max = lesson_word_range(plan.source_words)
+    return LESSON_PROMPT.format(
+        index=plan.index,
+        total=total,
+        chapter_titles=_prompt_titles(plan, by_id),
+        book_map=book_map,
+        prev_lesson_line=prev_context,
+        source=source,
+        words_min=words_min,
+        words_max=words_max,
     )
 
 
@@ -578,31 +682,13 @@ def _generate_lesson(
     llm: LLMClient,
     system: str,
     plan: LessonPlan,
-    total: int,
-    source: str,
-    prev_gist: str,
-    by_id: dict[str, Chapter],
+    prompt: str,
+    words_min: int = WORDS_MIN,
+    words_max: int = WORDS_MAX,
 ) -> dict:
-    prev_line = (
-        f"The previous lesson covered — {prev_gist}\n" if prev_gist else ""
-    )
-    prompt = LESSON_PROMPT.format(
-        index=plan.index,
-        total=total,
-        chapter_titles=_prompt_titles(plan, by_id),
-        prev_lesson_line=prev_line,
-        source=source,
-        words_min=WORDS_MIN,
-        words_max=WORDS_MAX,
-    )
-    raw = llm.complete(
-        system=system,
-        messages=[{"role": "user", "content": prompt}],
-        max_tokens=32000,
-        json_mode=True,
-    )
+    raw = _complete_lesson_json(llm, system, prompt)
     data = _parse_json(raw)
-    errors = _validate_lesson(data)
+    errors = _validate_lesson(data, words_min, words_max)
     if errors:
         problem_lines = []
         for e in errors:
@@ -619,14 +705,9 @@ def _generate_lesson(
             + "\n- ".join(problem_lines)
         )
         print(f"  [thử lại] bài {plan.index} do: {'; '.join(errors)}", file=sys.stderr)
-        raw2 = llm.complete(
-            system=system,
-            messages=[{"role": "user", "content": retry_prompt}],
-            max_tokens=32000,
-            json_mode=True,
-        )
+        raw2 = _complete_lesson_json(llm, system, retry_prompt)
         data2 = _parse_json(raw2)
-        errors2 = _validate_lesson(data2)
+        errors2 = _validate_lesson(data2, words_min, words_max)
         if not errors2:
             data = data2
         elif data2 is not None and not _fatal_errors(errors2):
@@ -642,6 +723,103 @@ def _generate_lesson(
                 + "; ".join(errors2 or errors)
             )
     return _sanitize_lesson(data)
+
+
+def _complete_lesson_json(llm: LLMClient, system: str, prompt: str) -> str:
+    """Goi LLM cho 1 bai hoc; output bi cat -> "" de nhanh retry xu ly nhu JSON loi."""
+    try:
+        return llm.complete(
+            system=system,
+            messages=[{"role": "user", "content": prompt}],
+            max_tokens=32000,
+            json_mode=True,
+            temperature=SUMMARY_TEMPERATURE,
+        )
+    except LLMTruncatedError as exc:
+        print(f"  [cảnh báo] {exc}", file=sys.stderr)
+        return ""
+
+
+_NUMBER_RE = re.compile(r"\d[\d.,]*\d|\d")
+# 2+ tu viet hoa toan ASCII lien tiep ("Daniel Kahneman", "Harvard Business") —
+# cau tieng Viet hiem khi sinh ra chuoi nhu vay nen it bao dong nham.
+_NAME_RE = re.compile(r"\b[A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,}){1,2}\b")
+
+
+def _normalize_number(tok: str) -> str:
+    return re.sub(r"[.,]", "", tok)
+
+
+def _grounded_fields_text(lesson: dict) -> str:
+    """Van ban cua cac truong PHAI bam nguon (bo commentary/assumptions_limits)."""
+    parts = [lesson.get("title", ""), lesson.get("intro", ""), lesson.get("action", "")]
+    parts += list(lesson.get("key_insights", [])) + list(lesson.get("exercises", []))
+    for sec in lesson.get("sections", []):
+        parts += [sec.get("heading", ""), sec.get("reasoning", ""), sec.get("html", "")]
+    return _plain_text(" ".join(str(p) for p in parts))
+
+
+def find_unsupported_claims(lesson: dict, source: str, lesson_index: int = 0) -> list[str]:
+    """So lieu va ten rieng xuat hien trong bai nhung KHONG co trong nguon."""
+    text = _grounded_fields_text(lesson)
+    source_numbers = {_normalize_number(n) for n in _NUMBER_RE.findall(source)}
+    source_lower = source.lower()
+
+    missing: list[str] = []
+    for tok in dict.fromkeys(_NUMBER_RE.findall(text)):
+        norm = _normalize_number(tok)
+        if not norm.isdigit() or int(norm) < GROUNDING_MIN_NUMBER or int(norm) == lesson_index:
+            continue
+        if norm not in source_numbers:
+            missing.append(tok)
+    for name in dict.fromkeys(_NAME_RE.findall(text)):
+        if name.lower() not in source_lower:
+            missing.append(name)
+    return missing
+
+
+def _ground_lesson(
+    llm: LLMClient,
+    system: str,
+    prompt: str,
+    lesson: dict,
+    source: str,
+    lesson_index: int,
+    words_min: int = WORDS_MIN,
+    words_max: int = WORDS_MAX,
+) -> dict:
+    """Mot luot sua neu bai co so lieu/ten rieng khong tim thay trong nguon.
+
+    Truong hop thuong gap la khong co gi phai sua -> khong ton them lenh goi.
+    Ban sua khong hop le thi giu ban goc (chi canh bao).
+    """
+    missing = find_unsupported_claims(lesson, source, lesson_index)
+    if not missing:
+        return lesson
+    print(
+        f"  [bám nguồn] bài {lesson_index}: {len(missing)} mục không có trong nguồn "
+        f"({', '.join(missing[:6])}) — đang sửa...",
+        file=sys.stderr,
+    )
+    fix_prompt = (
+        prompt
+        + "\n\nHere is your draft of this lesson:\n"
+        + json.dumps(lesson, ensure_ascii=False)
+        + "\n\nThese numbers/names appear in the draft but NOT in the source material: "
+        + "; ".join(missing)
+        + "\nRewrite the draft: remove each of them, or correct it to match the source exactly. "
+        "Keep everything else (structure, length, style) unchanged. Outside knowledge is still "
+        "allowed ONLY in 'commentary' and 'assumptions_limits'. Return the full JSON in the same shape."
+    )
+    fixed = _parse_json(_complete_lesson_json(llm, system, fix_prompt))
+    if fixed is None or _fatal_errors(_validate_lesson(fixed, words_min, words_max)):
+        print(f"  [bám nguồn] bài {lesson_index}: bản sửa không hợp lệ, giữ bản gốc.", file=sys.stderr)
+        return lesson
+    fixed = _sanitize_lesson(fixed)
+    still = find_unsupported_claims(fixed, source, lesson_index)
+    if still:
+        print(f"  [bám nguồn] bài {lesson_index}: còn {len(still)} mục chưa kiểm chứng: {', '.join(still[:6])}", file=sys.stderr)
+    return fixed
 
 
 def _prompt_titles(plan: LessonPlan, by_id: dict[str, Chapter]) -> str:
@@ -662,7 +840,11 @@ def _fatal_errors(errors: list[str]) -> bool:
     return any(e.startswith(fatal_prefixes) for e in errors)
 
 
-def _validate_lesson(data: dict | None) -> list[str]:
+def _validate_lesson(
+    data: dict | None,
+    words_min: int = WORDS_MIN,
+    words_max: int = WORDS_MAX,
+) -> list[str]:
     if data is None:
         return ["JSON did not parse"]
     errors: list[str] = []
@@ -708,9 +890,9 @@ def _validate_lesson(data: dict | None) -> list[str]:
         return errors
 
     words = _lesson_word_count(data)
-    if not (WORDS_MIN * 0.75 <= words <= WORDS_MAX * 1.2):
+    if not (words_min * 0.75 <= words <= words_max * 1.2):
         errors.append(
-            f"total length is {words} Vietnamese words; required {WORDS_MIN}-{WORDS_MAX}"
+            f"total length is {words} Vietnamese words; required {words_min}-{words_max}"
         )
     return errors
 
@@ -815,6 +997,59 @@ def _render_lesson_html(lesson: dict, index: int, total: int, source_title: str)
     return "\n".join(parts)
 
 
+def _html_to_paragraphs(html: str) -> list[str]:
+    soup = BeautifulSoup(f"<div>{html}</div>", "lxml")
+    paras = [p.get_text(" ", strip=True) for p in soup.find_all(["p", "li"])]
+    paras = [p for p in paras if p]
+    return paras or ([soup.get_text(" ", strip=True)] if soup.get_text(strip=True) else [])
+
+
+def _cached_json(cache: TranslationCache, key: str) -> dict:
+    """Doc JSON tu cache; ban cu tung cache {} khi loi -> coi nhu chua co."""
+    cached = cache.get(key)
+    if not cached:
+        return {}
+    try:
+        data = json.loads(cached)
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _complete_json_section(
+    llm: LLMClient,
+    system: str,
+    prompt: str,
+    required: tuple[str, ...],
+    max_tokens: int,
+    label: str,
+    attempts: int = 2,
+) -> dict:
+    """Goi LLM o JSON mode, thu lai neu parse loi hoac thieu truong bat buoc.
+
+    Tra {} neu van that bai — caller quyet dinh co cache hay khong.
+    """
+    for attempt in range(1, attempts + 1):
+        try:
+            raw = llm.complete(
+                system=system,
+                messages=[{"role": "user", "content": prompt}],
+                max_tokens=max_tokens,
+                json_mode=True,
+                temperature=SUMMARY_TEMPERATURE,
+            )
+        except LLMTruncatedError as exc:
+            print(f"  [thử lại] {label}: {exc}", file=sys.stderr)
+            continue
+        data = _parse_json(raw)
+        if isinstance(data, dict) and all(data.get(k) for k in required):
+            return data
+        missing = [k for k in required if not (isinstance(data, dict) and data.get(k))]
+        print(f"  [thử lại {attempt}/{attempts}] {label}: thiếu {', '.join(missing)}", file=sys.stderr)
+    print(f"  [cảnh báo] Không sinh được {label} hợp lệ.", file=sys.stderr)
+    return {}
+
+
 def _generate_overview(
     llm: LLMClient,
     book: Book,
@@ -822,12 +1057,23 @@ def _generate_overview(
     lessons: list[dict],
     cache: TranslationCache,
     version: str,
+    brief: dict | None = None,
 ) -> str:
     lesson_titles = "\n".join(f"{i}. {les['title']}" for i, les in enumerate(lessons, start=1))
     insight_blocks = []
     for i, les in enumerate(lessons, start=1):
         insight_lines = "\n".join(f"- {x}" for x in les["key_insights"])
-        insight_blocks.append(f"Bài {i} — {les['title']}:\n{insight_lines}")
+        # Kem mach lap luan tung muc: chi co insight 1 dong thi tom tat 1 trang
+        # thanh "tom tat cua tom tat", mat co che va vi du.
+        reasoning_lines = "\n".join(
+            f"  · {sec.get('heading', '')}: {sec.get('reasoning', '')}"
+            for sec in les.get("sections", [])
+            if sec.get("reasoning")
+        )
+        block = f"Bài {i} — {les['title']}:\n{insight_lines}"
+        if reasoning_lines:
+            block += f"\n  Mạch lập luận:\n{reasoning_lines}"
+        insight_blocks.append(block)
     prompt = OVERVIEW_PROMPT.format(
         title=book.title,
         author=book.author or "unknown",
@@ -838,21 +1084,24 @@ def _generate_overview(
         insights_block="\n\n".join(insight_blocks),
     )
     key = TranslationCache.key(f"overview:{prompt}", llm.model, version)
-    cached = cache.get(key)
-    if cached is not None:
-        data = json.loads(cached)
-    else:
+    data = _cached_json(cache, key)
+    if not data:
         print("Đang viết bài mở đầu...", flush=True)
-        raw = llm.complete(
+        data = _complete_json_section(
+            llm,
             system="You write engaging Vietnamese book-summary introductions.",
-            messages=[{"role": "user", "content": prompt}],
-            max_tokens=3000,
+            prompt=prompt,
+            required=("intro_html", "one_page_summary_html"),
+            max_tokens=6000,
+            label="bài mở đầu",
         )
-        data = _parse_json(raw) or {}
-        cache.put(key, json.dumps(data, ensure_ascii=False))
+        if data:  # không cache kết quả rỗng — lần chạy sau còn cơ hội sửa
+            cache.put(key, json.dumps(data, ensure_ascii=False))
 
     intro = _sanitize_html(str(data.get("intro_html", "")))
     one_page = _sanitize_html(str(data.get("one_page_summary_html", "")))
+    if brief is not None:
+        brief["one_page_summary"] = _html_to_paragraphs(one_page)
 
     return "\n".join(
         [
@@ -883,18 +1132,19 @@ def _generate_recap(
         insights_block=insights_block,
     )
     key = TranslationCache.key(f"recap:{prompt}", llm.model, version)
-    cached = cache.get(key)
-    if cached is not None:
-        data = json.loads(cached)
-    else:
+    data = _cached_json(cache, key)
+    if not data:
         print("Đang viết bài tổng kết...", flush=True)
-        raw = llm.complete(
+        data = _complete_json_section(
+            llm,
             system="You write insightful Vietnamese book-summary conclusions.",
-            messages=[{"role": "user", "content": prompt}],
-            max_tokens=3000,
+            prompt=prompt,
+            required=("synthesis_html", "final_action_html"),
+            max_tokens=6000,
+            label="bài tổng kết",
         )
-        data = _parse_json(raw) or {}
-        cache.put(key, json.dumps(data, ensure_ascii=False))
+        if data:
+            cache.put(key, json.dumps(data, ensure_ascii=False))
 
     synthesis = _sanitize_html(str(data.get("synthesis_html", "")))
     final_action = _sanitize_html(str(data.get("final_action_html", "")))

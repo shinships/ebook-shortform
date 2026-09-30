@@ -58,3 +58,4 @@ remotion-renderer/public/render_*
 # Covers are project assets to commit; ignore generated ones if needed
 # /covers/*  <- uncomment to ignore covers
 
+scratch/

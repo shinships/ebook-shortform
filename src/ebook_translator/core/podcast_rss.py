@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import email.utils
 import html
+import json
 import os
 import re
 import shutil
@@ -28,6 +29,8 @@ DEFAULT_PORT = 8000
 SETTINGS_PATH = PROJECT_DIR / "logs" / ".bot_settings.json"
 # Độ dài tối thiểu của chuỗi so khớp khi dò ảnh bìa gần đúng theo tên file
 MIN_FUZZY_COVER_MATCH = 12
+# Thời lượng tối thiểu của tập podcast (giây) — loại bỏ các audio ngắn/thử nghiệm (< 3 phút)
+MIN_EPISODE_DURATION_SECONDS = 180
 
 
 def _env_file_path() -> Path | None:
@@ -326,6 +329,69 @@ def clean_episode_title(stem: str, mp3_path: Path | None = None) -> str:
     return f"{clean_title}{suffix}"
 
 
+def episode_notes_path(mp3_path: Path) -> Path:
+    return mp3_path.with_suffix(".notes.json")
+
+
+def write_episode_notes(
+    mp3_path: Path,
+    summary: str | None = None,
+    key_points: list[str] | None = None,
+    chapters: list[tuple[float, str]] | None = None,
+    cast: list[str] | None = None,
+) -> Path:
+    """Ghi (hoặc cập nhật) file notes kèm tập podcast để làm show notes RSS.
+
+    cast: các dòng mô tả dàn vai, ví dụ "Mark Zuckerberg → giọng Gia Huy · 45%".
+    """
+    path = episode_notes_path(mp3_path)
+    data: dict = {}
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except ValueError:
+            data = {}
+    if summary:
+        data["summary"] = summary
+    if key_points:
+        data["key_points"] = [str(p) for p in key_points if str(p).strip()]
+    if chapters:
+        data["chapters"] = [{"start": round(float(t), 2), "title": name} for t, name in chapters]
+    if cast:
+        data["cast"] = [str(c) for c in cast if str(c).strip()]
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    return path
+
+
+def _format_timestamp(seconds: float) -> str:
+    seconds = int(seconds)
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
+def _notes_sidecar_text(mp3_path: Path) -> str:
+    path = episode_notes_path(mp3_path)
+    if not path.exists():
+        return ""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError:
+        return ""
+    blocks = []
+    if data.get("summary"):
+        blocks.append(str(data["summary"]))
+    if data.get("key_points"):
+        blocks.append("Ý chính:\n" + "\n".join(f"• {p}" for p in data["key_points"]))
+    if data.get("cast"):
+        blocks.append("Người nói:\n" + "\n".join(f"• {c}" for c in data["cast"]))
+    if data.get("chapters"):
+        blocks.append("Chương:\n" + "\n".join(
+            f"{_format_timestamp(c.get('start', 0))} {c.get('title', '')}" for c in data["chapters"]
+        ))
+    return "\n\n".join(blocks)
+
+
 def find_show_notes_for_audio(mp3_path: Path) -> str:
     """Tìm nội dung tóm tắt / kịch bản tương ứng để làm Show Notes cho tập podcast.
     
@@ -415,6 +481,11 @@ def find_show_notes_for_audio(mp3_path: Path) -> str:
                 if len(desc_clean) > 800:
                     desc_clean = desc_clean[:797] + "..."
                 summary_extra = f"\n\n{desc_clean}"
+
+    sidecar = _notes_sidecar_text(mp3_path)
+    if sidecar:
+        # Ý chính + mốc chương có giá trị hơn 800 ký tự đầu của kịch bản.
+        summary_extra = f"\n\n{sidecar}"
 
     return f"{prefix}{tag_line}{summary_extra}".strip()
 
@@ -531,7 +602,7 @@ def scan_podcast_episodes(podcasts_dir: Path | None = None) -> List[Dict[str, An
             continue
 
         duration_sec = get_audio_duration_seconds(mp3)
-        if duration_sec < 15:
+        if duration_sec < MIN_EPISODE_DURATION_SECONDS:
             continue
 
         title = clean_episode_title(mp3.stem, mp3_path=mp3)
@@ -778,7 +849,16 @@ def update_podcast_feed(
     desc = channel_description or meta["description"]
     owner_email = channel_email or meta["email"]
 
-    episodes = scan_podcast_episodes(target_dir)
+    from ebook_translator.core import podcast_cloud
+
+    all_episodes = scan_podcast_episodes(target_dir)
+    # Khi kênh phát từ R2, feed chỉ chứa các tập nằm trong ngân sách dung lượng R2;
+    # tập cũ hơn bị gỡ khỏi R2 (vẫn còn trên Drive archive) nên cũng phải rời feed.
+    cloud_on = podcast_cloud.r2_enabled() and output_xml is None and podcasts_dir is None
+    if cloud_on:
+        episodes, _ = podcast_cloud.select_within_budget(all_episodes)
+    else:
+        episodes = all_episodes
     xml_str = generate_podcast_rss_xml(
         episodes,
         base_url=base_url,
@@ -789,6 +869,8 @@ def update_podcast_feed(
     )
     out_file.write_text(xml_str, encoding="utf-8")
     print(f"📡 Đã cập nhật Private RSS Feed ({len(episodes)} tập) tại: {out_file}")
+    if cloud_on:
+        podcast_cloud.cloud_sync(all_episodes, episodes, out_file)
     return out_file
 
 

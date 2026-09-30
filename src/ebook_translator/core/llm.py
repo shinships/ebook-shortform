@@ -137,6 +137,8 @@ class LLMClient:
 
         self.input_tokens = 0
         self.output_tokens = 0
+        # True neu lan goi gan nhat bi cat vi cham max_tokens
+        self.last_truncated = False
 
     # ---- init helpers ----
 
@@ -245,19 +247,60 @@ class LLMClient:
         messages: list[dict],
         max_tokens: int = 8000,
         json_mode: bool = False,
+        temperature: float | None = None,
     ) -> str:
         """Goi API voi retry/backoff; tra ve text cua response.
 
         json_mode=True: yeu cau model tra JSON hop le.
+        temperature=None: dung mac dinh cua provider.
+
+        Neu output bi cat vi cham max_tokens, goi lai MOT lan voi gap doi han
+        muc. Van bi cat: JSON thi raise LLMTruncatedError (JSON cut cut la vo
+        dung), van ban thuong thi canh bao va tra ve phan da co.
         """
+        text = self._dispatch(system, messages, max_tokens, json_mode, temperature)
+        if not self.last_truncated:
+            return text
+
+        retry_tokens = min(max_tokens * 2, MAX_OUTPUT_TOKENS_CAP)
+        if retry_tokens > max_tokens:
+            print(
+                f"  [truncated] Output cham max_tokens={max_tokens}, thu lai voi {retry_tokens}...",
+                file=sys.stderr,
+            )
+            text = self._dispatch(system, messages, retry_tokens, json_mode, temperature)
+            if not self.last_truncated:
+                return text
+
+        if json_mode:
+            raise LLMTruncatedError(
+                f"Output JSON bi cat o max_tokens={retry_tokens} ({len(text)} ky tu)"
+            )
+        print(f"  ⚠️ [truncated] Output van bi cat o max_tokens={retry_tokens}.", file=sys.stderr)
+        return text
+
+    def _dispatch(
+        self,
+        system: str,
+        messages: list[dict],
+        max_tokens: int,
+        json_mode: bool,
+        temperature: float | None,
+    ) -> str:
+        self.last_truncated = False
         if self.provider == "aicoworker":
-            return self._complete_aicoworker(system, messages, max_tokens, json_mode)
+            return self._complete_aicoworker(system, messages, max_tokens, json_mode, temperature)
         if self.provider == "openai":
-            return self._complete_openai(system, messages, max_tokens, json_mode)
-        return self._complete_gemini(system, messages, max_tokens, json_mode)
+            return self._complete_openai(system, messages, max_tokens, json_mode, temperature)
+        return self._complete_gemini(system, messages, max_tokens, json_mode, temperature)
 
     def _complete_openai(
-        self, system: str, messages: list[dict], max_tokens: int, json_mode: bool = False
+        self,
+        system: str,
+        messages: list[dict],
+        max_tokens: int,
+        json_mode: bool = False,
+        temperature: float | None = None,
     ) -> str:
         import openai
 
@@ -268,6 +311,8 @@ class LLMClient:
             "messages": oai_messages,
             "max_tokens": max_tokens,
         }
+        if temperature is not None and not _rejects_temperature(self.model):
+            kwargs["temperature"] = temperature
         
         if json_mode:
             # DeepSeek hỗ trợ response_format={"type": "json_object"}
@@ -279,6 +324,7 @@ class LLMClient:
             try:
                 resp = self.client.chat.completions.create(**kwargs)
                 self._record_openai_usage(resp)
+                self.last_truncated = _openai_truncated(resp)
                 return resp.choices[0].message.content or ""
             except (openai.RateLimitError, openai.APIError) as exc:
                 last_exc = exc
@@ -310,7 +356,12 @@ class LLMClient:
         raise RuntimeError("Đã vượt quá số lần thử lại tối đa")
 
     def _complete_aicoworker(
-        self, system: str, messages: list[dict], max_tokens: int, json_mode: bool = False
+        self,
+        system: str,
+        messages: list[dict],
+        max_tokens: int,
+        json_mode: bool = False,
+        temperature: float | None = None,
     ) -> str:
         """Gọi proxy, retry lỗi tạm thời rồi xoay fallback model theo thứ tự."""
         import openai
@@ -325,6 +376,8 @@ class LLMClient:
         }
         if json_mode:
             kwargs["response_format"] = {"type": "json_object"}
+        if temperature is not None:
+            kwargs["temperature"] = temperature
 
         for model_index, model in enumerate(models):
             try:
@@ -353,6 +406,7 @@ class LLMClient:
             try:
                 resp = self.client.chat.completions.create(**request_kwargs)
                 self._record_openai_usage(resp)
+                self.last_truncated = _openai_truncated(resp)
                 return resp.choices[0].message.content or ""
             except openai.APIError as exc:
                 if not _is_retryable_aicoworker_error(exc, openai):
@@ -388,7 +442,12 @@ class LLMClient:
             self.output_tokens += getattr(usage, "completion_tokens", 0) or 0
 
     def _complete_gemini(
-        self, system: str, messages: list[dict], max_tokens: int, json_mode: bool = False
+        self,
+        system: str,
+        messages: list[dict],
+        max_tokens: int,
+        json_mode: bool = False,
+        temperature: float | None = None,
     ) -> str:
         from google.genai import errors, types
         import google.genai as genai
@@ -398,6 +457,7 @@ class LLMClient:
             system_instruction=system,
             max_output_tokens=max_tokens,
             response_mime_type="application/json" if json_mode else None,
+            temperature=temperature,
         )
         delay = 5.0
         keys_tried = 0
@@ -419,6 +479,7 @@ class LLMClient:
                         usage.thoughts_token_count or 0
                     )
                 model_consecutive_failures = 0
+                self.last_truncated = _gemini_truncated(resp)
                 return resp.text or ""
             except errors.APIError as exc:
                 last_exc = exc
@@ -508,6 +569,33 @@ class LLMClient:
     @property
     def total_tokens(self) -> int:
         return self.input_tokens + self.output_tokens
+
+
+class LLMTruncatedError(RuntimeError):
+    """Output bi cat vi cham max_tokens ngay ca sau khi tang han muc."""
+
+
+# Tran tren khi tu dong tang max_tokens cho lan goi lai.
+MAX_OUTPUT_TOKENS_CAP = 65536
+
+
+def _rejects_temperature(model: str) -> bool:
+    """Model suy luan cua OpenAI (o1/o3...) bao loi neu gui temperature."""
+    return model.startswith(("o1", "o3", "o4"))
+
+
+def _openai_truncated(resp) -> bool:
+    choices = getattr(resp, "choices", None) or []
+    return bool(choices) and getattr(choices[0], "finish_reason", None) == "length"
+
+
+def _gemini_truncated(resp) -> bool:
+    candidates = getattr(resp, "candidates", None) or []
+    if not candidates:
+        return False
+    reason = getattr(candidates[0], "finish_reason", None)
+    name = getattr(reason, "name", None) or str(reason or "")
+    return name.upper().endswith("MAX_TOKENS")
 
 
 def _parse_fallback_models(raw: str | None, primary: str) -> list[str]:

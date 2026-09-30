@@ -208,5 +208,66 @@ class AICoworkerProxyTests(unittest.TestCase):
         )
 
 
+def truncated_response(text="cut", finish_reason="length"):
+    resp = response(text)
+    resp.choices[0].finish_reason = finish_reason
+    return resp
+
+
+class TruncationTests(unittest.TestCase):
+    # Mượn setUp/make_client của proxy để có client OpenAI giả, không chạy lại test của nó.
+    setUp = AICoworkerProxyTests.setUp
+    make_client = AICoworkerProxyTests.make_client
+
+    def test_retries_once_with_double_tokens_when_truncated(self):
+        seen = []
+
+        def behavior(kwargs):
+            seen.append(kwargs["max_tokens"])
+            if len(seen) == 1:
+                return truncated_response("half")
+            return truncated_response("full", finish_reason="stop")
+
+        client = self.make_client(behavior)
+        with contextlib.redirect_stderr(io.StringIO()):
+            result = client.complete("s", [{"role": "user", "content": "x"}], max_tokens=1000)
+
+        self.assertEqual(result, "full")
+        self.assertEqual(seen, [1000, 2000])
+        self.assertFalse(client.last_truncated)
+
+    def test_json_still_truncated_raises(self):
+        client = self.make_client(lambda kwargs: truncated_response('{"a": '))
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(llm.LLMTruncatedError):
+                client.complete("s", [{"role": "user", "content": "x"}], max_tokens=10, json_mode=True)
+
+    def test_plain_text_still_truncated_returns_partial(self):
+        client = self.make_client(lambda kwargs: truncated_response("partial"))
+        with contextlib.redirect_stderr(io.StringIO()):
+            result = client.complete("s", [{"role": "user", "content": "x"}], max_tokens=10)
+        self.assertEqual(result, "partial")
+        self.assertTrue(client.last_truncated)
+
+    def test_temperature_is_forwarded(self):
+        captured = {}
+
+        def behavior(kwargs):
+            captured.update(kwargs)
+            return response("ok")
+
+        client = self.make_client(behavior)
+        client.complete("s", [{"role": "user", "content": "x"}], temperature=0.3)
+        self.assertEqual(captured["temperature"], 0.3)
+
+    def test_gemini_finish_reason_detection(self):
+        reason = types.SimpleNamespace(name="MAX_TOKENS")
+        resp = types.SimpleNamespace(candidates=[types.SimpleNamespace(finish_reason=reason)])
+        self.assertTrue(llm._gemini_truncated(resp))
+        resp.candidates[0].finish_reason = types.SimpleNamespace(name="STOP")
+        self.assertFalse(llm._gemini_truncated(resp))
+        self.assertFalse(llm._gemini_truncated(types.SimpleNamespace(candidates=None)))
+
+
 if __name__ == "__main__":
     unittest.main()

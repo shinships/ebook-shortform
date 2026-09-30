@@ -3,9 +3,9 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "ebook-shortform"
-version = "0.1.0"
-description = "Dich va tom tat ebook tieng Anh (PDF/EPUB) sang tieng Viet, xuat EPUB"
+name = "hearo"
+version = "0.2.0"
+description = "Hearo — Biến sách, bài viết & video YouTube thành tóm tắt microlearning và audio podcast tiếng Việt"
 requires-python = ">=3.10"
 dependencies = [
     "google-genai>=1.0",
@@ -22,10 +22,14 @@ dependencies = [
     "yt-dlp>=2024.0",
     "requests>=2.31",
     "faster-whisper>=1.2.1",
+    "sherpa-onnx>=1.12",
     "numpy>=1.24",
+    "boto3>=1.34",
 ]
 
 [project.scripts]
+hearo = "ebook_translator.cli_summarize:main"
+hearo-translate = "ebook_translator.cli:main"
 ebook-translate = "ebook_translator.cli:main"
 ebook-summarize = "ebook_translator.cli_summarize:main"
 

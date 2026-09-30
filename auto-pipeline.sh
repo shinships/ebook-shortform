@@ -15,8 +15,25 @@ set -euo pipefail
 
 # ── Cấu hình ────────────────────────────────────────────────────────────────
 PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
-VENV_BIN="$PROJECT_DIR/.venv-mac/bin"
-SUMMARIZE="$VENV_BIN/ebook-summarize"
+
+# Tự động phát hiện môi trường ảo Python phù hợp
+if [[ -n "${VIRTUAL_ENV:-}" && -x "${VIRTUAL_ENV}/bin/ebook-summarize" ]]; then
+    VENV_BIN="${VIRTUAL_ENV}/bin"
+elif [[ -x "$PROJECT_DIR/.venv-mac/bin/ebook-summarize" ]]; then
+    VENV_BIN="$PROJECT_DIR/.venv-mac/bin"
+elif [[ -x "$PROJECT_DIR/.venv/bin/ebook-summarize" ]]; then
+    VENV_BIN="$PROJECT_DIR/.venv/bin"
+elif command -v ebook-summarize >/dev/null 2>&1; then
+    VENV_BIN="$(dirname "$(command -v ebook-summarize)")"
+else
+    VENV_BIN="$PROJECT_DIR/.venv/bin"
+fi
+
+if [[ -x "$VENV_BIN/hearo" ]]; then
+    SUMMARIZE="$VENV_BIN/hearo"
+else
+    SUMMARIZE="$VENV_BIN/ebook-summarize"
+fi
 
 INBOX="$PROJECT_DIR/inbox"
 OUTPUT="$PROJECT_DIR/output"
@@ -40,6 +57,7 @@ fi
 # ── Parse arguments ─────────────────────────────────────────────────────────
 DRY_RUN=false
 NO_TELEGRAM=false
+STANDALONE=false
 EXTRA_ARGS=()
 SPECIFIC_FILES=()
 
@@ -48,12 +66,21 @@ for arg in "$@"; do
         DRY_RUN=true
     elif [[ "$arg" == "--no-telegram" ]]; then
         NO_TELEGRAM=true
+    elif [[ "$arg" == "--standalone" || "$arg" == "--personal" ]]; then
+        STANDALONE=true
+        NO_TELEGRAM=true
     elif [[ -f "$arg" ]]; then
         SPECIFIC_FILES+=("$arg")
     else
         EXTRA_ARGS+=("$arg")
     fi
 done
+
+# Tự động kích hoạt chế độ độc lập cá nhân nếu không cấu hình Telegram
+if [[ -z "${TELEGRAM_BOT_TOKEN:-}" || -z "${TELEGRAM_CHAT_ID:-}" ]]; then
+    NO_TELEGRAM=true
+    STANDALONE=true
+fi
 
 # ── Hàm tiện ích ────────────────────────────────────────────────────────────
 timestamp() { date "+%Y-%m-%d %H:%M:%S"; }
@@ -73,16 +100,16 @@ log_section() {
 
 # ── Pre-flight checks ───────────────────────────────────────────────────────
 if [[ ! -x "$SUMMARIZE" ]]; then
-    echo "❌ Không tìm thấy $SUMMARIZE"
-    echo "   Chạy: cd $PROJECT_DIR && .venv-mac/bin/pip install -e ."
+    echo "❌ Không tìm thấy ebook-summarize tại: $VENV_BIN"
+    echo "   Chạy: pip install -e . (hoặc kiểm tra lại virtual environment)"
     exit 1
 fi
 
 mkdir -p "$INBOX" "$OUTPUT" "$ORIGINALS" "$PROCESSING" "$LOGS"
 
-# Bot và pipeline dùng chung một lease SQLite cho phần xử lý tốn tài nguyên.
-# Chạy dry-run không cần giữ lock vì không thực thi pipeline.
-if ! $DRY_RUN; then
+# Chỉ giữ lease SQLite khi phối hợp chạy song song với Telegram Bot ngầm.
+# Khi chạy cá nhân (standalone), dry-run hoặc không có Telegram Bot, bỏ qua bước lock này.
+if ! $DRY_RUN && ! $STANDALONE && [[ -f "$JOB_DB" && -f "$LOCK_HELPER" ]]; then
     LOCK_READY="$LOGS/.pipeline-lock-ready.$$"
     "$VENV_BIN/python" "$LOCK_HELPER" \
         --db "$JOB_DB" \
@@ -114,15 +141,11 @@ if ! $DRY_RUN; then
                 echo "⏭️ Processing lock đang bận; pipeline sẽ thoát sạch."
                 exit 0
             fi
-            echo "❌ Không khởi tạo được processing lock (mã $lock_rc)." >&2
-            exit "$lock_rc"
+            echo "⚠️ Không khởi tạo được processing lock (mã $lock_rc), tiếp tục chạy độc lập." >&2
+            break
         fi
         sleep 0.1
     done
-    if ! $lock_ready; then
-        echo "❌ Timeout khi chờ processing lock." >&2
-        exit 1
-    fi
 fi
 
 # ── Thu thập file đầu vào ───────────────────────────────────────────────────
@@ -284,8 +307,8 @@ print(cleaned if cleaned else stem)
         echo "   → $OUTPUT/${stem}_short.epub"
         echo ""
 
-        # Gửi tới Telegram nếu có cấu hình trong .env hoặc env vars (và không tắt bằng --no-telegram)
-        if ! $NO_TELEGRAM && [[ -f "$PROJECT_DIR/scripts/send_to_telegram.py" ]]; then
+        # Gửi tới Telegram nếu có cấu hình trong .env hoặc env vars (và không tắt bằng --no-telegram / standalone)
+        if ! $NO_TELEGRAM && [[ -n "${TELEGRAM_BOT_TOKEN:-}" ]] && [[ -f "$PROJECT_DIR/scripts/send_to_telegram.py" ]]; then
             echo "   📤 Đang gửi file tới Telegram..."
             "$VENV_BIN/python" "$PROJECT_DIR/scripts/send_to_telegram.py" "$OUTPUT/${stem}_short.epub" \
                 --caption "📚 <b>${stem}</b> (Tóm tắt chuyên sâu kiểu Shortform)" || true

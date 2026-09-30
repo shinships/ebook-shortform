@@ -636,6 +636,53 @@ def pick_voices_for_cast(
     return assigned
 
 
+def assign_overflow_voices(
+    turns: list[tuple[str, str]],
+    voice_map: dict[str, str],
+    engine: str | None = None,
+    reserved: set[str] | None = None,
+) -> dict[str, str]:
+    """Khi nhiều vai buộc phải dùng chung giọng (hết giọng riêng), chọn giọng dùng
+    lại sao cho hai lượt KỀ NHAU ít khi trùng giọng nhất.
+
+    Vai nói nhiều nhất (theo số ký tự) giữ giọng đã gán; các vai trùng giọng còn
+    lại được chọn trong cùng giới tính, tránh giọng của những người hay nói ngay
+    trước/sau mình. Kết quả tất định.
+    """
+    eng = (engine or get_default_engine()).lower().strip()
+    reserved = {resolve_voice_code(v, engine=eng) for v in (reserved or set())}
+    chars: dict[str, int] = {}
+    for sid, text in turns:
+        chars[sid] = chars.get(sid, 0) + len(text)
+    order = sorted((sid for sid in voice_map if sid in chars), key=lambda s: (-chars[s], s))
+
+    # Đếm số lần hai vai nói kề nhau.
+    adjacency: dict[str, dict[str, int]] = {}
+    for (a, _), (b, _) in zip(turns, turns[1:]):
+        if a != b:
+            adjacency.setdefault(a, {})[b] = adjacency.setdefault(a, {}).get(b, 0) + 1
+            adjacency.setdefault(b, {})[a] = adjacency.setdefault(b, {}).get(a, 0) + 1
+
+    out = dict(voice_map)
+    owner: dict[str, str] = {}
+    for sid in order:
+        voice = out[sid]
+        if voice not in owner:
+            owner[voice] = sid
+            continue
+        gender = voice_gender(voice, eng) or "male"
+        pool = [v for v in CASTING_ORDER.get(eng, {}).get(gender, []) if v not in reserved] or [voice]
+        usage = {v: sum(1 for x in out.values() if x == v) for v in pool}
+
+        def conflict(candidate: str) -> tuple[int, int, int]:
+            clash = sum(n for nb, n in adjacency.get(sid, {}).items() if out.get(nb) == candidate)
+            return (clash, usage[candidate], pool.index(candidate))
+
+        out[sid] = min(pool, key=conflict)
+        owner.setdefault(out[sid], sid)
+    return out
+
+
 def describe_cast(voice_map: dict[str, str], engine: str | None = None) -> str:
     """Mô tả dàn giọng để in log / show notes: 'MC → Anh Khôi (Nam Bắc)'."""
     eng = (engine or get_default_engine()).lower().strip()
@@ -708,9 +755,19 @@ def _segment_for_engine(text: str, engine: str, max_chars: int = 220) -> list[st
     if engine != "zerotts":
         return split_text_into_sentences(text, max_chars=max_chars)
 
+    # Import tại chỗ: các hàm này KHÔNG có ở scope module. Trước đây thiếu import
+    # nên NameError bị nuốt và mỗi lượt thoại đi vào TTS nguyên khối, chưa chuẩn hoá.
+    try:
+        from zerotts import normalize_vi_text
+        from zerotts.chunking import chunk_text, clean_segment_punctuation, normalize_punctuation
+    except ImportError:
+        print("⚠️ [zerotts] Thiếu bộ chuẩn hoá/chunker, cắt câu theo dấu chấm.", file=sys.stderr)
+        return split_text_into_sentences(text, max_chars=max_chars)
+
     try:
         norm_text = normalize_vi_text(text)
-    except Exception:
+    except Exception as e:
+        print(f"⚠️ [zerotts] Chuẩn hoá văn bản lỗi: {e}", file=sys.stderr)
         norm_text = text
     try:
         segments = [
@@ -718,8 +775,9 @@ def _segment_for_engine(text: str, engine: str, max_chars: int = 220) -> list[st
             for s in chunk_text(normalize_punctuation(norm_text), max_chunk_sec=15.0)
         ]
         segments = [s for s in segments if s.strip()]
-    except Exception:
-        segments = []
+    except Exception as e:
+        print(f"⚠️ [zerotts] Chunker lỗi: {e}, cắt câu theo dấu chấm.", file=sys.stderr)
+        segments = split_text_into_sentences(norm_text, max_chars=max_chars)
     return segments or [norm_text]
 
 
@@ -737,6 +795,303 @@ def _atempo_filter(speed: float) -> str | None:
         remaining /= 0.5
     factors.append(remaining)
     return ",".join(f"atempo={f:g}" for f in factors)
+
+
+# ── Làm sạch văn bản trước TTS ──
+
+# Nhãn âm thanh của phụ đề YouTube ([Music], [tiếng cười]...). Nếu lọt vào kịch
+# bản, TTS sẽ đọc to chúng lên. Chỉ xoá ngoặc vuông chứa từ khoá âm thanh, không
+# đụng tới các ngoặc vuông khác.
+_CAPTION_CUE_WORDS = (
+    r"music|musique|applause|laughter|laughs?|laughing|cheering|cheers|inaudible|"
+    r"crosstalk|silence|noise|sighs?|coughs?|chuckles?|background|"
+    r"âm\s*nhạc|nhạc(?:\s*nền)?|tiếng\s*\w+|vỗ\s*tay|cười|im\s*lặng|"
+    r"không\s*nghe\s*rõ|ồn\s*ào|reo\s*hò"
+)
+_CAPTION_TAG_RE = re.compile(
+    rf"\[\s*(?:{_CAPTION_CUE_WORDS})(?:[^\]\n]{{0,40}})\]", re.IGNORECASE
+)
+
+
+def strip_caption_tags(text: str) -> str:
+    """Xoá nhãn âm thanh của phụ đề ([Music], [tiếng nhạc], ♪...) khỏi văn bản."""
+    if not text:
+        return ""
+    text = _CAPTION_TAG_RE.sub("", text)
+    text = text.replace("♪", "").replace("♫", "")
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    return re.sub(r" +([,.!?;:])", r"\1", text)
+
+
+# Các ký hiệu mà bộ chuẩn hoá của engine đọc sai (đo trên zerotts.normalize_vi_text:
+# "10x" → "mười x", "$5M" → "$năm M", "vs"/"R&D"/"e.g." giữ nguyên). Viết acronym
+# (AI, CEO...) thì để engine tự xử lý vì cách đọc tuỳ giọng/engine.
+_MONEY_SCALE = {"k": "nghìn", "thousand": "nghìn", "m": "triệu", "million": "triệu",
+                "b": "tỷ", "bn": "tỷ", "billion": "tỷ", "t": "nghìn tỷ", "trillion": "nghìn tỷ"}
+def _vi_decimal(num: str) -> str:
+    """'2.5' (kiểu Anh) → '2,5' để engine đọc "hai phẩy năm", không phải "hai chấm năm"."""
+    return re.sub(r"^(\d+)\.(\d{1,2})$", r"\1,\2", num)
+
+
+_PRONUNCIATION_RULES: list[tuple[re.Pattern, object]] = [
+    (re.compile(r"\$\s?(\d+(?:[.,]\d+)?)\s?(k|m|bn|b|t|thousand|million|billion|trillion)\b", re.IGNORECASE),
+     lambda m: f"{_vi_decimal(m.group(1))} {_MONEY_SCALE[m.group(2).lower()]} đô la"),
+    (re.compile(r"\$\s?(\d+(?:[.,]\d+)?)"), r"\1 đô la"),
+    (re.compile(r"(?<![\w.])(\d+(?:[.,]\d+)?)\s?[xX](?!\w)"), r"\1 lần"),
+    (re.compile(r"\bvs\.?(?=\s)", re.IGNORECASE), "so với"),
+    (re.compile(r"\be\.g\.", re.IGNORECASE), "ví dụ"),
+    (re.compile(r"\bi\.e\.", re.IGNORECASE), "tức là"),
+    (re.compile(r"\bR&D\b"), "nghiên cứu và phát triển"),
+    (re.compile(r"(?<=\w)\s*&\s*(?=\w)"), " và "),
+]
+
+
+def apply_pronunciation_rules(text: str) -> str:
+    for pattern, repl in _PRONUNCIATION_RULES:
+        text = pattern.sub(repl, text)
+    return text
+
+
+def prepare_tts_text(text: str) -> str:
+    """Chuẩn bị văn bản cho mọi engine: bỏ nhãn phụ đề, sửa ký hiệu hay đọc sai, khử lặp do LLM."""
+    return sanitize_repetitions(apply_pronunciation_rules(strip_caption_tags(text or "")))
+
+
+# ── Hậu kỳ audio: highpass + tốc độ + loudnorm 2 pass → MP3 mono ──
+
+# Quá ngưỡng này thì coi render là thất bại thay vì âm thầm bỏ đoạn.
+MAX_FAILED_SEGMENT_RATE = 0.03
+
+LOUDNORM_TARGET_I = -16.0
+LOUDNORM_TARGET_TP = -1.5
+LOUDNORM_TARGET_LRA = 11.0
+DEFAULT_BITRATE_KBPS = 96
+
+
+def podcast_bitrate_kbps() -> int:
+    """Bitrate MP3 cho podcast (env PODCAST_BITRATE, mặc định 96 kbps mono).
+
+    96k mono là thừa cho giọng nói, và giữ được tập 40 phút dưới giới hạn 45MB
+    của Telegram mà không phải nén lại lần hai.
+    """
+    raw = (os.getenv("PODCAST_BITRATE") or "").strip().lower().rstrip("k")
+    try:
+        return max(32, int(raw)) if raw else DEFAULT_BITRATE_KBPS
+    except ValueError:
+        return DEFAULT_BITRATE_KBPS
+
+
+def podcast_bitrate() -> str:
+    return f"{podcast_bitrate_kbps()}k"
+
+
+def _loudnorm_spec() -> str:
+    return f"loudnorm=I={LOUDNORM_TARGET_I:g}:TP={LOUDNORM_TARGET_TP:g}:LRA={LOUDNORM_TARGET_LRA:g}"
+
+
+def _parse_loudnorm_json(stderr: str) -> dict | None:
+    """Lấy khối JSON cuối cùng mà filter loudnorm in ra stderr."""
+    import json
+
+    start = stderr.rfind("{")
+    end = stderr.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        return json.loads(stderr[start:end + 1])
+    except ValueError:
+        return None
+
+
+def measure_loudness(path: Path, pre_filters: list[str] | None = None) -> dict | None:
+    """Đo loudness (pass 1 của loudnorm). Trả dict input_i/input_tp/... hoặc None."""
+    chain = ",".join([*(pre_filters or []), f"{_loudnorm_spec()}:print_format=json"])
+    proc = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-nostats", "-i", str(path), "-af", chain, "-f", "null", "-"],
+        capture_output=True, text=True,
+    )
+    if proc.returncode != 0:
+        return None
+    return _parse_loudnorm_json(proc.stderr)
+
+
+def _finite(value) -> bool:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return False
+    return v == v and v not in (float("inf"), float("-inf"))
+
+
+def encode_final_mp3(
+    src: Path,
+    dest: Path,
+    speed: float = 1.0,
+    bitrate: str | None = None,
+    loudnorm: bool = True,
+) -> bool:
+    """Encode bản cuối của một tập podcast.
+
+    Chuỗi xử lý: highpass 60Hz (bỏ DC/ù) → atempo → loudnorm 2 pass về
+    -16 LUFS / -1.5 dBTP → MP3 mono 48kHz. Trả False nếu ffmpeg lỗi — không có
+    đường lui ghi WAV, để caller biết là render thất bại.
+    """
+    pre = ["highpass=f=60"]
+    tempo = _atempo_filter(speed)
+    if tempo:
+        pre.append(tempo)
+
+    filters = list(pre)
+    if loudnorm:
+        m = measure_loudness(src, pre)
+        keys = ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset")
+        if m and all(_finite(m.get(k)) for k in keys):
+            filters.append(
+                f"{_loudnorm_spec()}:measured_I={m['input_i']}:measured_TP={m['input_tp']}"
+                f":measured_LRA={m['input_lra']}:measured_thresh={m['input_thresh']}"
+                f":offset={m['target_offset']}:linear=true"
+            )
+        elif m is not None:
+            # Đo được nhưng ra -inf (gần như im lặng) → bỏ loudnorm, tránh khuếch đại nhiễu
+            print("⚠️ [audio] Không đo được loudness hợp lệ, bỏ qua loudnorm.", file=sys.stderr)
+        else:
+            filters.append(_loudnorm_spec())
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "ffmpeg", "-y", "-hide_banner", "-i", str(src),
+        "-af", ",".join(filters),
+        "-ac", "1", "-ar", "48000",
+        "-c:a", "libmp3lame", "-b:a", bitrate or podcast_bitrate(),
+        str(dest),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        print(f"❌ Lỗi ffmpeg khi encode bản cuối: {proc.stderr[-800:]}", file=sys.stderr)
+        return False
+    return True
+
+
+def _probe_duration(path: Path) -> float | None:
+    proc = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
+        capture_output=True, text=True,
+    )
+    try:
+        return float(proc.stdout.strip())
+    except ValueError:
+        return None
+
+
+def audio_qa(
+    path: Path,
+    script_text: str | None = None,
+    engine: str | None = None,
+    speed: float = 1.15,
+) -> dict:
+    """Kiểm tra nhanh một file podcast sau khi render.
+
+    Trả dict gồm duration, lufs, true_peak, long_silences (khoảng lặng ≥3s),
+    expected (thời lượng ước tính từ số ký tự), ok (False nếu lệch nặng) và
+    problems (danh sách lý do). Không raise: QA không được làm hỏng job.
+    """
+    report: dict = {"ok": True, "problems": []}
+    duration = _probe_duration(path)
+    report["duration"] = duration
+    if not duration:
+        report["ok"] = False
+        report["problems"].append("không đọc được thời lượng")
+        return report
+
+    m = measure_loudness(path)
+    if m and _finite(m.get("input_i")):
+        report["lufs"] = float(m["input_i"])
+        report["true_peak"] = float(m["input_tp"]) if _finite(m.get("input_tp")) else None
+
+    proc = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-nostats", "-i", str(path),
+         "-af", "silencedetect=n=-45dB:d=3", "-f", "null", "-"],
+        capture_output=True, text=True,
+    )
+    report["long_silences"] = proc.stderr.count("silence_end")
+
+    if script_text:
+        expected = estimate_duration_sec(script_text, engine, speed)
+        report["expected"] = expected
+        ratio = duration / expected if expected else 1.0
+        report["duration_ratio"] = ratio
+        # Ngắn hơn nhiều → mất nội dung; dài hơn nhiều → TTS lặp/ảo giác.
+        if ratio < 0.6 or ratio > 1.6:
+            report["ok"] = False
+            report["problems"].append(
+                f"thời lượng {duration / 60:.1f}p lệch so với ước tính {expected / 60:.1f}p"
+            )
+    if report["long_silences"] > max(3, int(duration // 600)):
+        report["problems"].append(f"{report['long_silences']} khoảng lặng ≥3s")
+    return report
+
+
+def write_mp3_chapters(
+    mp3_path: Path,
+    chapters: list[tuple[float, str]],
+    title: str | None = None,
+    artist: str | None = None,
+    album: str | None = None,
+) -> bool:
+    """Ghi ID3 CHAP (chapter) + title/artist/album vào MP3 bằng ffmpeg, không encode lại.
+
+    chapters: [(giây bắt đầu, tiêu đề)] tăng dần. Apple Podcasts / Overcast đọc
+    được CHAP để hiện danh sách chương và cho nhảy chương.
+    """
+    duration = _probe_duration(mp3_path)
+    if not duration:
+        return False
+    points = sorted((max(0.0, float(t)), name) for t, name in chapters if name)
+    points = [p for p in points if p[0] < duration]
+
+    def esc(v: str) -> str:
+        return re.sub(r"([=;#\\\n])", r"\\\1", v)
+
+    lines = [";FFMETADATA1"]
+    for key, val in (("title", title), ("artist", artist), ("album", album)):
+        if val:
+            lines.append(f"{key}={esc(val)}")
+    for i, (start, name) in enumerate(points):
+        end = points[i + 1][0] if i + 1 < len(points) else duration
+        lines += ["[CHAPTER]", "TIMEBASE=1/1000", f"START={int(start * 1000)}",
+                  f"END={int(end * 1000)}", f"title={esc(name)}"]
+
+    meta = mp3_path.with_suffix(".ffmeta.txt")
+    tmp = mp3_path.with_suffix(".chap_tmp.mp3")
+    meta.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    try:
+        proc = subprocess.run(
+            ["ffmpeg", "-y", "-hide_banner", "-i", str(mp3_path), "-i", str(meta),
+             "-map", "0", "-map_metadata", "1", "-map_chapters", "1",
+             "-c", "copy", "-id3v2_version", "3", str(tmp)],
+            capture_output=True, text=True,
+        )
+        if proc.returncode != 0 or not tmp.exists():
+            print(f"⚠️ Không ghi được chapter: {proc.stderr[-400:]}", file=sys.stderr)
+            tmp.unlink(missing_ok=True)
+            return False
+        tmp.replace(mp3_path)
+        return True
+    finally:
+        meta.unlink(missing_ok=True)
+
+
+def format_audio_qa(report: dict) -> str:
+    """Dòng tóm tắt QA ngắn để gắn vào log / caption Telegram."""
+    parts = []
+    dur = report.get("duration")
+    if dur:
+        parts.append(f"⏱ {int(dur // 60)}:{int(dur % 60):02d}")
+    if report.get("lufs") is not None:
+        parts.append(f"{report['lufs']:.0f} LUFS")
+    if report.get("problems"):
+        parts.append("⚠️ " + "; ".join(report["problems"]))
+    return " · ".join(parts)
 
 
 def get_vieneu_model():
@@ -774,8 +1129,8 @@ def call_zerotts_tts(
     cfg_scale: float = 1.0,
     audio_temperature: float = 0.8,
 ) -> bool:
-    """Tổng hợp âm thanh bằng ZeroTTS (CPU Real-Time, 48kHz, WER 1.03%) và xuất MP3 192k."""
-    text = sanitize_repetitions(text)
+    """Tổng hợp âm thanh bằng ZeroTTS (CPU Real-Time, 48kHz, WER 1.03%) và xuất MP3."""
+    text = prepare_tts_text(text)
     try:
         from zerotts import normalize_vi_text
         from zerotts.audio import concat_with_silence, save_wav
@@ -852,17 +1207,9 @@ def call_zerotts_tts(
     try:
         save_wav(audio, str(tmp_wav_path), sample_rate=tts.sample_rate)
 
-        # 5. Dùng FFmpeg để tối ưu, chuẩn hóa và áp dụng tốc độ (atempo) sang MP3 192k 48kHz
-        cmd = ["ffmpeg", "-y", "-i", str(tmp_wav_path)]
-        if abs(speed - 1.0) > 0.01:
-            cmd.extend(["-filter:a", f"atempo={speed}"])
-        cmd.extend(["-b:a", "192k", "-ar", "48000", str(output_path)])
-
-        proc = subprocess.run(cmd, capture_output=True, text=True)
-        if proc.returncode != 0:
-            print(f"⚠️ Cảnh báo FFmpeg: {proc.stderr}. Lưu trực tiếp file WAV...", file=sys.stderr)
-            save_wav(audio, str(output_path.with_suffix(".wav")), sample_rate=tts.sample_rate)
-            return True
+        # 5. Hậu kỳ: highpass + atempo + loudnorm → MP3 mono 48kHz
+        if not encode_final_mp3(tmp_wav_path, output_path, speed=speed):
+            return False
 
         print(f"🎉 Đã tạo thành công file Podcast MP3 (ZeroTTS 48kHz, {speed}x): {output_path}")
         return True
@@ -878,7 +1225,7 @@ def call_vieneu_tts(
     speed: float = 1.0,
 ) -> bool:
     """Tổng hợp giọng nói bằng VieNeu-TTS v3 Turbo on-device (48kHz) và xuất file MP3 studio."""
-    text = sanitize_repetitions(text)
+    text = prepare_tts_text(text)
     try:
         vieneu_model = get_vieneu_model()
     except ImportError:
@@ -915,21 +1262,22 @@ def call_vieneu_tts(
     try:
         vieneu_model.save(audio, str(tmp_wav_path))
 
-        cmd = ["ffmpeg", "-y", "-i", str(tmp_wav_path)]
-        if abs(speed - 1.0) > 0.01:
-            cmd.extend(["-filter:a", f"atempo={speed}"])
-        cmd.extend(["-b:a", "192k", "-ar", "48000", str(output_path)])
-
-        proc = subprocess.run(cmd, capture_output=True, text=True)
-        if proc.returncode != 0:
-            print(f"⚠️ Cảnh báo FFmpeg: {proc.stderr}. Lưu file WAV...", file=sys.stderr)
-            vieneu_model.save(audio, str(output_path.with_suffix(".wav")))
-            return True
+        if not encode_final_mp3(tmp_wav_path, output_path, speed=speed):
+            return False
 
         print(f"🎉 Đã tạo thành công file Podcast MP3 (VieNeu 48kHz, {speed}x): {output_path}")
         return True
     finally:
         tmp_wav_path.unlink(missing_ok=True)
+
+
+def vbee_callback_url() -> str | None:
+    """URL callback Vbee của chính mình (VBEE_CALLBACK_URL, hoặc server podcast)."""
+    explicit = (os.getenv("VBEE_CALLBACK_URL") or "").strip()
+    if explicit:
+        return explicit
+    base = (os.getenv("PODCAST_SERVER_BASE_URL") or "").strip().rstrip("/")
+    return f"{base}/vbee-callback" if base else None
 
 
 def call_vbee_tts(
@@ -939,9 +1287,14 @@ def call_vbee_tts(
     token: str,
     voice_code: str = "hn_female_maiphuong_vdts_48k-fhg",
     speed: float = 1.15,
+    finalize: bool = True,
 ) -> bool:
-    """Gọi Vbee TTS API để sinh file âm thanh MP3 (Cloud dự phòng)."""
-    text = sanitize_repetitions(text)
+    """Gọi Vbee TTS API để sinh file âm thanh MP3 (Cloud dự phòng).
+
+    finalize=True: file tải về được đưa qua hậu kỳ chung (loudnorm, mono).
+    Render đa giọng truyền False vì sẽ hậu kỳ một lần sau khi ghép.
+    """
+    text = prepare_tts_text(text)
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Bearer {token}",
@@ -950,13 +1303,18 @@ def call_vbee_tts(
     payload = {
         "app_id": app_id,
         "response_type": "indirect",
-        "callback_url": "https://httpbin.org/post",
         "input_text": text,
         "voice_code": voice_code,
         "audio_type": "mp3",
         "bitrate": 128,
         "speed_rate": speed,
     }
+    # Ta tự poll trạng thái nên không cần callback. Trước đây callback trỏ tới
+    # httpbin.org — gửi metadata mỗi request ra bên thứ ba. Chỉ đặt khi có URL
+    # của chính mình.
+    callback_url = vbee_callback_url()
+    if callback_url:
+        payload["callback_url"] = callback_url
 
     print(f"🎙️ Đang gửi kịch bản ({len(text)} ký tự) tới Vbee API với giọng [{voice_code}]...")
     try:
@@ -992,11 +1350,19 @@ def call_vbee_tts(
             audio_url = res_info.get("audio_link")
             print(f"✅ Render Vbee thành công! Đang tải file MP3...")
             output_path.parent.mkdir(parents=True, exist_ok=True)
-            with requests.get(audio_url, stream=True) as stream_res:
+            download_path = output_path.with_suffix(".vbee.mp3") if finalize else output_path
+            with requests.get(audio_url, stream=True, timeout=60) as stream_res:
                 stream_res.raise_for_status()
-                with open(output_path, "wb") as f:
+                with open(download_path, "wb") as f:
                     for chunk in stream_res.iter_content(chunk_size=16384):
                         f.write(chunk)
+            if finalize:
+                try:
+                    # Vbee đã áp speed_rate phía server → không atempo lần nữa
+                    if not encode_final_mp3(download_path, output_path, speed=1.0):
+                        return False
+                finally:
+                    download_path.unlink(missing_ok=True)
             print(f"🎉 Đã lưu file Podcast MP3: {output_path}")
             return True
         elif status == "FAILED":
@@ -1025,7 +1391,7 @@ def call_tts(
     - Nếu engine='vieneu': VieNeu -> ZeroTTS -> Vbee (nếu có key)
     - Nếu engine='vbee': Vbee -> ZeroTTS -> VieNeu
     """
-    text = sanitize_repetitions(text)
+    text = prepare_tts_text(text)
     env = load_env(ENV_PATH)
     active_engine = (engine or os.environ.get("TTS_ENGINE") or env.get("TTS_ENGINE") or "zerotts").lower().strip()
 
@@ -1143,6 +1509,11 @@ def _resolve_cast(voice_map: dict[str, str], engine: str) -> dict[str, str]:
     return {sid: converted[sid] for sid in voice_map}
 
 
+def _turn_gap(silence_turn, prev_turn: tuple[str, str], turn: tuple[str, str]) -> float:
+    """Khoảng lặng khi đổi người nói: số cố định, hoặc hàm (lượt trước, lượt này) → giây."""
+    return float(silence_turn(prev_turn, turn)) if callable(silence_turn) else float(silence_turn)
+
+
 def _render_multivoice_numpy(
     turns: list[tuple[str, str]],
     output_path: Path,
@@ -1150,11 +1521,16 @@ def _render_multivoice_numpy(
     engine: str,
     speed: float,
     silence_sentence: float,
-    silence_turn: float,
+    silence_turn: float | Callable[[tuple[str, str], tuple[str, str]], float],
     bitrate: str,
     progress: Callable[[int, int, str], None] | None = None,
+    turn_starts: list[tuple[str, float]] | None = None,
 ) -> bool:
-    """Render đa giọng cho các engine on-device trả về numpy array (vieneu, zerotts)."""
+    """Render đa giọng cho các engine on-device trả về numpy array (vieneu, zerotts).
+
+    turn_starts: nếu truyền list, được điền (mã người nói, giây bắt đầu) của từng
+    lượt trong file cuối (đã tính tốc độ) — dùng để ghi chapter marker.
+    """
     import numpy as np
 
     if engine == "zerotts":
@@ -1186,19 +1562,46 @@ def _render_multivoice_numpy(
             model.save(audio, str(path))
 
     gap_sentence = np.zeros(int(silence_sentence * sample_rate), dtype=np.float32)
-    gap_turn = np.zeros(int(silence_turn * sample_rate), dtype=np.float32)
+    fade_len = max(1, int(0.005 * sample_rate))
+    fade_in = np.linspace(0.0, 1.0, fade_len, dtype=np.float32)
+    fade_out = fade_in[::-1]
+
+    def _smooth(audio):
+        """Bỏ DC offset và fade 5ms hai đầu để mối nối không bị 'click'."""
+        audio = np.asarray(audio, dtype=np.float32).reshape(-1)
+        if audio.size == 0:
+            return audio
+        audio = audio - float(np.mean(audio))
+        n = min(fade_len, audio.size // 2)
+        if n > 0:
+            audio[:n] *= fade_in[:n] if n == fade_len else np.linspace(0.0, 1.0, n, dtype=np.float32)
+            audio[-n:] *= fade_out[-n:] if n == fade_len else np.linspace(1.0, 0.0, n, dtype=np.float32)
+        return audio
 
     default_voice = resolve_voice_code(None, engine=engine)
-    pieces: list = []
+    # (audio, speaker_id | None) — None là khoảng lặng, không tham gia cân mức giọng
+    pieces: list[tuple] = []
     prev_speaker: str | None = None
     total = len(turns)
     failed = 0
+    attempted = 0
+
+    cursor = 0  # số mẫu đã ghép, để biết mỗi lượt bắt đầu ở giây thứ mấy
+    if turn_starts is not None:
+        turn_starts.clear()
 
     for idx, (speaker_id, text) in enumerate(turns):
         # Khoảng lặng đặt GIỮA các mảnh (không có khoảng lặng thừa ở đuôi file),
         # và chỉ dùng khoảng lặng dài khi thực sự đổi người nói.
         if prev_speaker is not None:
-            pieces.append(gap_turn if speaker_id != prev_speaker else gap_sentence)
+            if speaker_id != prev_speaker:
+                gap = np.zeros(int(_turn_gap(silence_turn, turns[idx - 1], turns[idx]) * sample_rate), dtype=np.float32)
+            else:
+                gap = gap_sentence
+            pieces.append((gap, None))
+            cursor += gap.size
+        if turn_starts is not None:
+            turn_starts.append((speaker_id, cursor / sample_rate / max(speed, 0.01)))
 
         voice = voice_map.get(speaker_id) or default_voice
         segments = _segment_for_engine(text, engine)
@@ -1210,27 +1613,52 @@ def _render_multivoice_numpy(
 
         for seg_idx, seg in enumerate(segments):
             if seg_idx:
-                pieces.append(gap_sentence)
+                pieces.append((gap_sentence, None))
+                cursor += gap_sentence.size
+            attempted += 1
             try:
-                pieces.append(np.asarray(synth(seg, voice), dtype=np.float32))
+                audio = _smooth(synth(seg, voice))
+                pieces.append((audio, speaker_id))
+                cursor += audio.size
             except Exception as e:
                 failed += 1
-                print(f"   ⚠️ Bỏ qua đoạn lỗi (lượt {idx + 1}, đoạn {seg_idx + 1}): {e}", file=sys.stderr)
+                print(f"   ⚠️ Đoạn lỗi (lượt {idx + 1}, đoạn {seg_idx + 1}): {e}", file=sys.stderr)
 
         prev_speaker = speaker_id
 
-    if not pieces:
+    if not any(spk is not None for _, spk in pieces):
         print("❌ [multivoice] Không tổng hợp được đoạn âm thanh nào.", file=sys.stderr)
         return False
     if failed:
-        print(f"⚠️ [multivoice] Có {failed} đoạn bị bỏ qua do lỗi tổng hợp.", file=sys.stderr)
+        rate = failed / max(attempted, 1)
+        print(f"⚠️ [multivoice] {failed}/{attempted} đoạn lỗi tổng hợp ({rate:.1%}).", file=sys.stderr)
+        if rate > MAX_FAILED_SEGMENT_RATE:
+            # Bỏ qua quá nhiều đoạn = tập podcast bị thủng nội dung mà vẫn báo thành công.
+            print("❌ [multivoice] Tỉ lệ lỗi vượt ngưỡng, huỷ render.", file=sys.stderr)
+            return False
 
-    master = np.concatenate(pieces)
+    # Cân mức giữa các giọng: mỗi người nói được đưa về cùng RMS trung vị, để
+    # các lượt thoại không lúc to lúc nhỏ. loudnorm sau đó lo mức tổng thể.
+    speaker_rms: dict[str, float] = {}
+    for spk in {spk for _, spk in pieces if spk is not None}:
+        voiced = [a for a, s in pieces if s == spk and a.size]
+        if voiced:
+            cat = np.concatenate(voiced)
+            speaker_rms[spk] = float(np.sqrt(np.mean(cat * cat))) if cat.size else 0.0
+    positive = sorted(v for v in speaker_rms.values() if v > 1e-6)
+    if len(positive) > 1:
+        target = positive[len(positive) // 2]
+        gains = {
+            spk: min(2.0, max(0.5, target / rms)) if rms > 1e-6 else 1.0
+            for spk, rms in speaker_rms.items()
+        }
+        pieces = [(a * gains[s] if s is not None else a, s) for a, s in pieces]
 
-    # Chống clipping khi ghép nhiều giọng có mức âm lượng khác nhau.
+    master = np.concatenate([a for a, _ in pieces])
+
+    # Chống clipping trước khi ghi WAV (loudnorm sẽ đặt lại mức cuối).
     peak = float(np.max(np.abs(master))) if master.size else 0.0
-    if peak > 1.0:
-        print(f"🔧 [multivoice] Chuẩn hóa đỉnh {peak:.2f} → 0.99 để tránh méo tiếng.")
+    if peak > 0.99:
         master = (master / peak) * 0.99
 
     duration_sec = len(master) / sample_rate
@@ -1242,17 +1670,8 @@ def _render_multivoice_numpy(
 
     try:
         write_wav(master, tmp_wav_path)
-        cmd = ["ffmpeg", "-y", "-i", str(tmp_wav_path)]
-        tempo = _atempo_filter(speed)
-        if tempo:
-            cmd.extend(["-filter:a", tempo])
-        cmd.extend(["-c:a", "libmp3lame", "-b:a", bitrate, "-ar", "48000", str(output_path)])
-
-        proc = subprocess.run(cmd, capture_output=True, text=True)
-        if proc.returncode != 0:
-            print(f"⚠️ Cảnh báo FFmpeg: {proc.stderr}. Lưu trực tiếp file WAV...", file=sys.stderr)
-            write_wav(master, output_path.with_suffix(".wav"))
-            return True
+        if not encode_final_mp3(tmp_wav_path, output_path, speed=speed, bitrate=bitrate):
+            return False
 
         size_mb = output_path.stat().st_size / (1024 * 1024)
         print(f"🎉 Đã tạo file Podcast đa giọng ({engine} 48kHz, {speed}x, {bitrate}): {output_path} ({size_mb:.2f} MB)")
@@ -1267,7 +1686,7 @@ def _render_multivoice_vbee(
     voice_map: dict[str, str],
     speed: float,
     silence_sentence: float,
-    silence_turn: float,
+    silence_turn: float | Callable[[tuple[str, str], tuple[str, str]], float],
     bitrate: str,
     app_id: str,
     token: str,
@@ -1296,7 +1715,7 @@ def _render_multivoice_vbee(
             try:
                 ok = call_vbee_tts(
                     text=text, output_path=part_path, app_id=app_id, token=token,
-                    voice_code=voice, speed=1.0,
+                    voice_code=voice, speed=1.0, finalize=False,
                 )
             except Exception as e:
                 print(f"   ⚠️ Lượt {idx + 1} lỗi: {e}", file=sys.stderr)
@@ -1307,13 +1726,17 @@ def _render_multivoice_vbee(
                 if next_speaker is None:
                     gap = 0.0          # không để im lặng thừa ở đuôi file
                 elif next_speaker != speaker_id:
-                    gap = silence_turn
+                    gap = _turn_gap(silence_turn, turns[idx], turns[idx + 1])
                 else:
                     gap = silence_sentence
                 rendered.append((part_path, gap))
 
         if not rendered:
             print("❌ [multivoice/vbee] Không render được lượt nào.", file=sys.stderr)
+            return False
+        failed = total - len(rendered)
+        if failed and failed / total > MAX_FAILED_SEGMENT_RATE:
+            print(f"❌ [multivoice/vbee] {failed}/{total} lượt lỗi, vượt ngưỡng — huỷ render.", file=sys.stderr)
             return False
 
         return _concat_mp3_with_gaps(rendered, output_path, speed, bitrate, tmp)
@@ -1337,7 +1760,7 @@ def _concat_mp3_with_gaps(
     """
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    def run_group(items: list[tuple[Path, float]], dest: Path, final: bool) -> bool:
+    def run_group(items: list[tuple[Path, float]], dest: Path) -> bool:
         cmd = ["ffmpeg", "-y"]
         for path, _ in items:
             cmd.extend(["-i", str(path)])
@@ -1353,15 +1776,10 @@ def _concat_mp3_with_gaps(
             labels.append(f"[{label}]")
 
         chain = "".join(labels) + f"concat=n={len(items)}:v=0:a=1[c]"
-        tempo = _atempo_filter(speed) if final else None
-        tail = f"[c]aresample=48000{',' + tempo if tempo else ''}[out]"
-        filters.extend([chain, tail])
+        filters.extend([chain, "[c]aresample=48000[out]"])
 
         cmd.extend(["-filter_complex", ";".join(filters), "-map", "[out]"])
-        if final:
-            cmd.extend(["-c:a", "libmp3lame", "-b:a", bitrate, "-ar", "48000"])
-        else:
-            cmd.extend(["-c:a", "pcm_s16le", "-ar", "48000"])
+        cmd.extend(["-c:a", "pcm_s16le", "-ar", "48000"])
         cmd.append(str(dest))
 
         proc = subprocess.run(cmd, capture_output=True, text=True)
@@ -1370,9 +1788,15 @@ def _concat_mp3_with_gaps(
             return False
         return True
 
+    # Ghép ra WAV rồi hậu kỳ một lần (tempo + loudnorm) qua encode_final_mp3.
+    master_wav = workdir / "master.wav"
+
+    def finish() -> bool:
+        return encode_final_mp3(master_wav, output_path, speed=speed, bitrate=bitrate)
+
     # Gom theo nhóm để filtergraph và dòng lệnh không vượt giới hạn OS/ffmpeg.
     if len(rendered) <= group_size:
-        return run_group(rendered, output_path, final=True)
+        return run_group(rendered, master_wav) and finish()
 
     groups: list[tuple[Path, float]] = []
     for gi in range(0, len(rendered), group_size):
@@ -1381,12 +1805,12 @@ def _concat_mp3_with_gaps(
         trailing_gap = batch[-1][1]
         batch = batch[:-1] + [(batch[-1][0], 0.0)]
         inter = workdir / f"group_{gi // group_size:03d}.wav"
-        if not run_group(batch, inter, final=False):
+        if not run_group(batch, inter):
             return False
         groups.append((inter, trailing_gap))
 
     groups = groups[:-1] + [(groups[-1][0], 0.0)]
-    return run_group(groups, output_path, final=True)
+    return run_group(groups, master_wav) and finish()
 
 
 def render_multivoice(
@@ -1396,22 +1820,27 @@ def render_multivoice(
     engine: str | None = None,
     speed: float = 1.15,
     silence_sentence: float = 0.20,
-    silence_turn: float = 0.65,
-    bitrate: str = "192k",
+    silence_turn: float | Callable[[tuple[str, str], tuple[str, str]], float] = 0.65,
+    bitrate: str | None = None,
     fallback: bool = True,
     progress: Callable[[int, int, str], None] | None = None,
+    turn_starts: list[tuple[str, float]] | None = None,
 ) -> bool:
     """Render một kịch bản đa giọng [(speaker_id, text)] thành một file MP3 duy nhất.
+
+    turn_starts: xem _render_multivoice_numpy. Engine Vbee không điền (để trống).
 
     Args:
         turns: Danh sách lượt nói (mã người nói, nội dung).
         voice_map: Ánh xạ mã người nói → mã giọng (xem pick_voices_for_cast).
         silence_sentence: Khoảng lặng giữa các câu trong cùng một lượt.
-        silence_turn: Khoảng lặng khi đổi người nói.
+        silence_turn: Khoảng lặng khi đổi người nói — số giây, hoặc hàm
+            (lượt trước, lượt này) → giây để đổi nhịp theo ngữ cảnh.
         progress: Callback (chỉ_số, tổng, mã_người_nói) để báo tiến độ.
     """
+    bitrate = bitrate or podcast_bitrate()
     clean_turns = [
-        (str(sid), sanitize_repetitions(text).strip())
+        (str(sid), prepare_tts_text(text).strip())
         for sid, text in (turns or [])
         if text and str(text).strip()
     ]
@@ -1431,13 +1860,15 @@ def render_multivoice(
             token = os.environ.get("VBEE_TOKEN") or env.get("VBEE_TOKEN")
             if not app_id or not token:
                 return False
+            if turn_starts is not None:
+                turn_starts.clear()
             return _render_multivoice_vbee(
                 clean_turns, output_path, cast, speed, silence_sentence,
                 silence_turn, bitrate, app_id, token, progress,
             )
         return _render_multivoice_numpy(
             clean_turns, output_path, cast, eng, speed, silence_sentence,
-            silence_turn, bitrate, progress,
+            silence_turn, bitrate, progress, turn_starts,
         )
 
     if active_engine == "vieneu":
@@ -1506,7 +1937,7 @@ def split_into_episodes(
     max_mb: float = 45.0,
     engine: str | None = None,
     speed: float = 1.15,
-    bitrate_kbps: int = 192,
+    bitrate_kbps: int | None = None,
     silence_sentence: float = 0.20,
     silence_turn: float = 0.65,
     prefer_speaker_break: bool = True,
@@ -1519,6 +1950,7 @@ def split_into_episodes(
     if not turns:
         return []
 
+    bitrate_kbps = bitrate_kbps or podcast_bitrate_kbps()
     bytes_per_sec = bitrate_kbps * 1000 / 8
     size_cap_sec = max(60.0, (max_mb * 1024 * 1024 - MP3_ID3_OVERHEAD_BYTES) / bytes_per_sec)
     target_cap_sec = target_minutes * 60.0
@@ -1625,7 +2057,7 @@ def episode_output_paths(base_path: Path, n_parts: int) -> list[Path]:
 def ensure_under_telegram_limit(
     path: Path,
     max_bytes: int = TELEGRAM_MAX_UPLOAD_BYTES,
-    ladder: tuple[str, ...] = ("128k", "96k", "64k"),
+    ladder: tuple[str, ...] = ("80k", "64k", "48k"),
 ) -> Path:
     """Nếu file vượt hạn mức Telegram thì RE-ENCODE xuống bitrate thấp hơn.
 
@@ -1636,7 +2068,11 @@ def ensure_under_telegram_limit(
     if not path.exists() or path.stat().st_size <= max_bytes:
         return path
 
+    current_kbps = podcast_bitrate_kbps()
     for bitrate in ladder:
+        # Chỉ nén XUỐNG: bậc cao hơn bitrate hiện tại chỉ làm file to ra.
+        if int(bitrate.rstrip("k")) >= current_kbps:
+            continue
         size_mb = path.stat().st_size / (1024 * 1024)
         print(
             f"📉 [telegram] {path.name} nặng {size_mb:.1f}MB > hạn mức "
@@ -1645,7 +2081,7 @@ def ensure_under_telegram_limit(
         tmp_out = path.with_name(f"{path.stem}.reenc{path.suffix}")
         proc = subprocess.run(
             ["ffmpeg", "-y", "-i", str(path), "-c:a", "libmp3lame",
-             "-b:a", bitrate, "-ar", "48000", str(tmp_out)],
+             "-b:a", bitrate, "-ac", "1", "-ar", "48000", str(tmp_out)],
             capture_output=True, text=True,
         )
         if proc.returncode != 0 or not tmp_out.exists():

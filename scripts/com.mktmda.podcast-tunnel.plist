@@ -14,12 +14,12 @@
         <string>/opt/homebrew/bin/cloudflared</string>
         <string>tunnel</string>
         <string>--config</string>
-        <string>/Users/mktmda/Projects/ebook-shortform/deploy/cloudflared/config.yml</string>
+        <string>/Users/mktmda/Projects/hearo/deploy/cloudflared/config.yml</string>
         <string>run</string>
     </array>
 
     <key>WorkingDirectory</key>
-    <string>/Users/mktmda/Projects/ebook-shortform</string>
+    <string>/Users/mktmda/Projects/hearo</string>
 
     <!-- Chay lien tuc, tu bat lai neu dut ket noi hoac crash -->
     <key>KeepAlive</key>
@@ -33,9 +33,9 @@
     <integer>15</integer>
 
     <key>StandardOutPath</key>
-    <string>/Users/mktmda/Projects/ebook-shortform/logs/podcast_tunnel.stdout.log</string>
+    <string>/Users/mktmda/Projects/hearo/logs/podcast_tunnel.stdout.log</string>
     <key>StandardErrorPath</key>
-    <string>/Users/mktmda/Projects/ebook-shortform/logs/podcast_tunnel.stderr.log</string>
+    <string>/Users/mktmda/Projects/hearo/logs/podcast_tunnel.stderr.log</string>
 
     <key>EnvironmentVariables</key>
     <dict>

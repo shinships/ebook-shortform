@@ -22,16 +22,14 @@ Cách dùng:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import re
 import subprocess
 import sys
-import tempfile
-import time
 from pathlib import Path
 from typing import Callable
 
-import requests
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_DIR / "src"))
@@ -42,7 +40,6 @@ from ebook_translator.core.tts import (
     DEFAULT_FALLBACK_VOICE_ZEROTTS,
     POPULAR_VOICES,
     VBEE_POPULAR_VOICES,
-    VBEE_TTS_URL,
     VIENEU_POPULAR_VOICES,
     VOICE_ALIASES,
     VOICE_TO_READER_NAME,
@@ -63,13 +60,149 @@ from ebook_translator.core.tts import (
     episode_output_paths,
     ensure_under_telegram_limit,
     estimate_duration_sec,
+    audio_qa,
+    format_audio_qa,
+    write_mp3_chapters,
 )
+from ebook_translator.core.article import clean_text_for_tts
+from ebook_translator.core.podcast_rss import write_episode_notes
 from ebook_translator.core.speakers import SpeakerPlan, detect_speakers
 
 ENV_PATH = PROJECT_DIR / ".env"
 PODCASTS_DIR = PROJECT_DIR / "output" / "podcasts"
 
 DEFAULT_VOICE = resolve_voice_code()
+PODCAST_SCRIPT_TEMPERATURE = 0.7  # văn nói cần tự nhiên hơn tóm tắt
+
+# Độ dài mục tiêu (ký tự) và trần nguồn đưa vào prompt cho từng chế độ.
+PODCAST_TARGET_CHARS = {"quick": (2500, 3500), "deep": (6500, 8500)}
+PODCAST_SOURCE_MAX_CHARS = {"quick": 20_000, "deep": 80_000}
+CONDENSE_CHUNK_CHARS = 25_000
+
+# Cụm sáo rỗng lặp lại nhiều nhất trong 56 kịch bản cũ (đếm ngày 2026-09-30).
+BANNED_PHRASES = (
+    "bẻ khóa", "mổ xẻ", "gai góc", "trần trụi", "khủng khiếp", "thảm hại", "tàn nhẫn",
+    "phũ phàng", "kiệt tác", "đắt giá", "cú hích", "thay đổi cuộc chơi", "vũ khí bí mật",
+)
+# Từ đệm dùng quá tay (~10 lần/kịch bản): chỉ giới hạn, không cấm.
+FILLER_WORDS = ("thực sự", "chính là", "sâu sắc", "cốt lõi")
+FILLER_MAX_PER_SCRIPT = 3
+
+
+def spoken_style_rules() -> str:
+    banned = ", ".join(f"'{p}'" for p in BANNED_PHRASES)
+    fillers = ", ".join(f"'{w}'" for w in FILLER_WORDS)
+    return (
+        "Phong cách văn nói:\n"
+        "- Câu ngắn, mỗi câu một ý, như đang nói chuyện với một người bạn thông minh.\n"
+        "- Cụ thể thay vì phóng đại: dùng ví dụ, số liệu, câu chuyện trong tài liệu thay cho tính từ mạnh.\n"
+        f"- Không dùng các cụm sáo rỗng: {banned}.\n"
+        f"- Tiết chế từ đệm {fillers}: mỗi từ tối đa {FILLER_MAX_PER_SCRIPT} lần cả bài.\n"
+        "- Thuật ngữ tiếng Anh: nói bằng tiếng Việt; chỉ giữ tiếng Anh khi không có từ tương đương, "
+        "tối đa một lần, không đặt trong ngoặc.\n"
+        "- Mỗi tên riêng giữ đúng một cách viết trong cả bài.\n"
+        "- Chỉ nói điều có trong tài liệu; khi bình luận, nói rõ đó là góc nhìn của bạn và không bịa số liệu.\n"
+    )
+
+
+def script_style_issues(script: str) -> list[str]:
+    """Các vấn đề văn phong đếm được trong kịch bản (rỗng = đạt)."""
+    lower = script.lower()
+    issues = [f"cụm sáo rỗng '{p}' ({lower.count(p)} lần)" for p in BANNED_PHRASES if p in lower]
+    issues += [
+        f"từ đệm '{w}' dùng {lower.count(w)} lần (tối đa {FILLER_MAX_PER_SCRIPT})"
+        for w in FILLER_WORDS
+        if lower.count(w) > FILLER_MAX_PER_SCRIPT
+    ]
+    return issues
+
+
+def revise_script_if_needed(
+    script: str,
+    llm: LLMClient,
+    system_prompt: str,
+    min_chars: int,
+    max_chars: int,
+    max_tokens: int,
+) -> str:
+    """Một lượt sửa nếu kịch bản lệch độ dài (±20%) hoặc dính cụm sáo rỗng."""
+    problems = script_style_issues(script)
+    n = len(script)
+    if n < min_chars * 0.8:
+        problems.append(f"quá ngắn ({n:,} ký tự, cần {min_chars:,}-{max_chars:,}): mở rộng bằng ví dụ và giải thích có trong tài liệu")
+    elif n > max_chars * 1.2:
+        problems.append(f"quá dài ({n:,} ký tự, cần {min_chars:,}-{max_chars:,}): rút gọn, bỏ ý lặp")
+    if not problems:
+        return script
+
+    print(f"✏️ Sửa kịch bản: {'; '.join(problems)}", file=sys.stderr)
+    revised = llm.complete(
+        system=system_prompt,
+        messages=[{
+            "role": "user",
+            "content": (
+                "Sửa kịch bản dưới đây để khắc phục các vấn đề sau, giữ nguyên nội dung, "
+                "giọng Host và cấu trúc mở đầu/kết thúc. Chỉ trả về kịch bản đã sửa.\n- "
+                + "\n- ".join(problems)
+                + f"\n\nKịch bản:\n{script}"
+            ),
+        }],
+        max_tokens=max_tokens,
+        temperature=PODCAST_SCRIPT_TEMPERATURE,
+    )
+    # Bản sửa hỏng (rỗng / cụt hẳn) thì giữ bản gốc
+    return revised if len(revised) >= min(n, min_chars) * 0.7 else script
+
+
+def _split_paragraph_chunks(text: str, max_chars: int) -> list[str]:
+    chunks: list[str] = []
+    cur = ""
+    for para in re.split(r"\n\s*\n", text):
+        if cur and len(cur) + len(para) > max_chars:
+            chunks.append(cur)
+            cur = ""
+        while len(para) > max_chars:  # đoạn quá dài: cắt cứng
+            chunks.append(para[:max_chars])
+            para = para[max_chars:]
+        cur = f"{cur}\n\n{para}" if cur else para
+    if cur.strip():
+        chunks.append(cur)
+    return chunks
+
+
+def condense_source(text: str, llm: LLMClient, max_chars: int, title: str, max_passes: int = 2) -> str:
+    """Cô đọng nguồn dài về dưới max_chars bằng notes theo từng đoạn (map-reduce).
+
+    Giữ đủ các phần của tài liệu thay vì cắt đầu/cuối. Chỉ cắt cứng khi cô đọng
+    hai lượt vẫn còn quá dài (có cảnh báo).
+    """
+    for n_pass in range(1, max_passes + 1):
+        if len(text) <= max_chars:
+            return text
+        chunks = _split_paragraph_chunks(text, CONDENSE_CHUNK_CHARS)
+        # Mỗi chunk nhận phần ngân sách tương ứng, để tổng notes vừa max_chars.
+        budget = max(1500, int(max_chars * 0.9 / max(1, len(chunks))))
+        print(f"📚 Nguồn {len(text):,} ký tự > {max_chars:,}: cô đọng lượt {n_pass} ({len(chunks)} phần, ~{budget:,} ký tự/phần)...")
+        notes = []
+        for i, chunk in enumerate(chunks, 1):
+            notes.append(llm.complete(
+                system="Bạn trích ghi chú trung thực, chi tiết từ tài liệu để người khác viết kịch bản podcast.",
+                messages=[{
+                    "role": "user",
+                    "content": (
+                        f"Phần {i}/{len(chunks)} của '{title}'. Viết ghi chú tiếng Việt dạng gạch đầu dòng, "
+                        f"tối đa khoảng {budget:,} ký tự: luận điểm và lý lẽ, ví dụ, câu chuyện, số liệu. "
+                        f"Giữ nguyên số liệu, tên riêng. Không bình luận thêm.\n\n{chunk}"
+                    ),
+                }],
+                max_tokens=max(1000, budget // 2),
+                temperature=0.3,
+            ).strip())
+        text = "\n\n".join(notes)
+    if len(text) > max_chars:
+        print(f"⚠️ Sau {max_passes} lượt cô đọng vẫn còn {len(text):,} ký tự, cắt còn {max_chars:,}.", file=sys.stderr)
+        text = text[:max_chars]
+    return text
 
 
 # ── Dọn dẹp chỉ dẫn sân khấu ──
@@ -116,11 +249,11 @@ _CRITIQUE_SYSTEM = (
     "mà là bổ sung một CHƯƠNG BÌNH LUẬN PHẢN BIỆN & MỞ RỘNG (~{target_chars} ký tự tiếng Việt).\n\n"
     "Nguyên tắc biên kịch:\n"
     "1. KHÔNG TÓM TẮT LẠI: Tuyệt đối không kể lại nội dung người nghe vừa nghe. Chỉ nhắc lại một "
-    "luận điểm ở mức đủ để người nghe định vị, rồi đi thẳng vào phần mổ xẻ.\n"
-    "2. PHẢN BIỆN & ĐỐI CHIẾU ĐA CHIỀU: Mổ xẻ các điểm mù và giới hạn của tác giả/diễn giả — "
+    "luận điểm ở mức đủ để người nghe định vị, rồi đi thẳng vào phần bình luận.\n"
+    "2. PHẢN BIỆN & ĐỐI CHIẾU ĐA CHIỀU: Chỉ ra các điểm mù và giới hạn của tác giả/diễn giả — "
     "khi nào lời khuyên này phản tác dụng? Nó ngầm giả định điều gì về bối cảnh, nguồn lực, "
-    "quy mô? Liên kết đối chiếu với các trường phái tư duy khác và đánh giá tính ứng dụng "
-    "trong kỷ nguyên số & AI hiện nay.\n"
+    "quy mô? Đối chiếu với các trường phái tư duy khác; chỉ liên hệ bối cảnh hiện nay "
+    "khi thật sự liên quan.\n"
     "3. KHUNG THỰC THI & HEURISTICS (DO & DON'T): Phân tích cụ thể 'Việc CẦN LÀM' vs "
     "'Bẫy CẦN TRÁNH', kèm câu hỏi tự kiểm toán (Self-Audit) để người nghe soi chiếu vào "
     "công việc và đời sống của chính mình.\n"
@@ -153,13 +286,19 @@ def generate_critique_section(
     video_info = video_info or {}
 
     scope = f" (phần {part_label})" if part_label else ""
-    closing = (
-        "Đây là phần CUỐI CÙNG của loạt tập này, nên hãy khép lại bằng một đúc kết xuyên suốt "
-        "toàn bộ nội dung và một lời chào ấm áp.\n"
-        if is_final
-        else "Đây CHƯA phải phần cuối; hãy kết thúc bằng một câu dẫn dắt sang phần tiếp theo, "
-        "không chào tạm biệt.\n"
-    )
+    if not is_final:
+        closing = (
+            "Đây CHƯA phải phần cuối; hãy kết thúc bằng một câu dẫn dắt sang phần tiếp theo, "
+            "không chào tạm biệt.\n"
+        )
+    elif part_label:
+        closing = (
+            "Đây là phần CUỐI CÙNG của loạt tập này, nên hãy khép lại bằng một đúc kết xuyên suốt "
+            "toàn bộ nội dung và một lời chào ấm áp.\n"
+        )
+    else:
+        # Tập đơn lẻ: không nhắc "loạt tập" (model sẽ bịa ra một chuỗi nội dung không có thật).
+        closing = "Hãy khép lại bằng một câu đúc kết ngắn và lời chào tạm biệt.\n"
 
     source_line = ""
     if video_info.get("channel"):
@@ -179,7 +318,15 @@ def generate_critique_section(
     else:
         sample = content_vi
 
-    system_prompt = _CRITIQUE_SYSTEM.format(reader_name=reader_name, target_chars=target_chars)
+    system_prompt = (
+        _CRITIQUE_SYSTEM.format(reader_name=reader_name, target_chars=target_chars)
+        + "\n\n" + spoken_style_rules()
+    )
+    if target_chars < 1500:
+        system_prompt += (
+            "\n\nNội dung gốc ngắn nên phần bình luận cũng phải NGẮN (~{n} ký tự): chỉ chọn 1-2 điểm "
+            "đáng bàn nhất, bỏ khung Do/Don't và câu hỏi tự kiểm toán nếu không đủ chỗ.".format(n=target_chars)
+        )
     prompt = (
         f"Nội dung gốc mà người nghe vừa nghe xong{scope}: '{book_title}'\n"
         f"{source_line}{closing}\n"
@@ -192,6 +339,7 @@ def generate_critique_section(
         system=system_prompt,
         messages=[{"role": "user", "content": prompt}],
         max_tokens=6000,
+        temperature=PODCAST_SCRIPT_TEMPERATURE,
     )
 
     script = strip_stage_directions(raw)
@@ -212,6 +360,151 @@ def generate_critique_section(
 HOST_SPEAKER_ID = "HOST"
 
 
+def _pick(seed: str, options: tuple[str, ...]) -> str:
+    """Chọn một mẫu câu cố định theo seed: đổi giữa các tập, ổn định khi render lại."""
+    digest = hashlib.sha1(seed.encode("utf-8")).digest()
+    return options[digest[0] % len(options)]
+
+
+CRITIQUE_SHARE = 0.25
+CRITIQUE_MIN_CHARS = 800
+CRITIQUE_MAX_CHARS = 3500
+_GENERIC_NAMES = ("khách mời", "người dẫn", "người nói", "diễn giả", "host", "guest", "speaker")
+
+
+def critique_target_chars(body_chars: int) -> int:
+    """Phần phản biện tỉ lệ với nội dung: clip 2 phút không cần 5 phút bình luận."""
+    return int(max(CRITIQUE_MIN_CHARS, min(CRITIQUE_MAX_CHARS, CRITIQUE_SHARE * body_chars)))
+
+
+def cast_intro_line(speaker_plan: SpeakerPlan | None, max_names: int = 3) -> str:
+    """Câu giới thiệu dàn người nói: bỏ tên trùng và nhãn chung chung, tối đa 3 tên."""
+    if not speaker_plan or not speaker_plan.is_multi:
+        return ""
+    share = speaker_plan.talk_share
+    ordered = sorted(speaker_plan.speakers, key=lambda sp: -share.get(sp.id, 0.0))
+    names: list[str] = []
+    for sp in ordered:
+        name = (sp.name or "").strip()
+        low = name.lower()
+        if (
+            not name or re.fullmatch(r"S\d+", name)
+            or any(low.startswith(g) for g in _GENERIC_NAMES)
+            or low in (n.lower() for n in names)
+        ):
+            continue
+        names.append(name)
+    others = len(speaker_plan.speakers) - min(len(names), max_names)
+    shown = names[:max_names]
+    if not shown:
+        return f" Nội dung có {len(speaker_plan.speakers)} người nói."
+    if len(speaker_plan.speakers) == 2 and len(shown) == 2:
+        return f" Nội dung là cuộc trò chuyện giữa {shown[0]} và {shown[1]}."
+    listed = ", ".join(shown[:-1]) + f" và {shown[-1]}" if len(shown) > 1 else shown[0]
+    if others > 0:
+        listed = ", ".join(shown) + f" cùng {others} người khác"
+    return f" Nội dung có sự tham gia của {listed}."
+
+
+def cast_notes_lines(speaker_plan: SpeakerPlan | None, voice_map: dict[str, str], engine: str | None) -> list[str]:
+    """Dòng show notes cho dàn vai: 'Tên → giọng Đọc · 45%'."""
+    if not speaker_plan or not speaker_plan.is_multi:
+        return []
+    share = speaker_plan.talk_share
+    lines = []
+    for sp in sorted(speaker_plan.speakers, key=lambda x: -share.get(x.id, 0.0)):
+        voice = voice_map.get(sp.id)
+        reader = get_reader_name(voice, engine=engine) if voice else "?"
+        pct = f" · {share[sp.id]:.0%}" if sp.id in share else ""
+        lines.append(f"{sp.name or sp.id} → giọng {reader}{pct}")
+    host = voice_map.get(HOST_SPEAKER_ID)
+    if host:
+        lines.append(f"Lời dẫn & phản biện → giọng {get_reader_name(host, engine=engine)}")
+    return lines
+
+
+def natural_turn_gap(prev_turn: tuple[str, str], turn: tuple[str, str]) -> float:
+    """Khoảng lặng khi đổi người nói, theo nhịp hội thoại thật.
+
+    Đối đáp nhanh (hai lượt ngắn) nghỉ ngắn; chuyển giữa lời dẫn của Host và
+    nội dung gốc nghỉ dài hơn để người nghe nhận ra đã sang phần khác.
+    """
+    (prev_sid, prev_text), (sid, text) = prev_turn, turn
+    if (prev_sid == HOST_SPEAKER_ID) != (sid == HOST_SPEAKER_ID):
+        return 1.0
+    if len(prev_text) < 150 and len(text) < 150:
+        return 0.35
+    return 0.6
+
+
+def _translate_chapter_titles(titles: list[str], llm: LLMClient | None) -> list[str]:
+    """Dịch tên chương YouTube bằng một lệnh gọi; lỗi thì giữ nguyên."""
+    if not titles or llm is None:
+        return titles
+    try:
+        raw = llm.complete(
+            system="Dịch tên các chương video sang tiếng Việt ngắn gọn, giữ tên riêng. CHỈ trả về JSON.",
+            messages=[{"role": "user", "content": (
+                'Trả về {"titles": [...]} đúng ' + str(len(titles)) + " phần tử, cùng thứ tự:\n"
+                + "\n".join(f"{i + 1}. {t}" for i, t in enumerate(titles))
+            )}],
+            max_tokens=800,
+            json_mode=True,
+        )
+        from ebook_translator.core.glossary import _parse_json
+
+        out = (_parse_json(raw) or {}).get("titles") or []
+        if len(out) == len(titles) and all(isinstance(t, str) and t.strip() for t in out):
+            return [t.strip() for t in out]
+    except Exception as e:
+        print(f"⚠️ Không dịch được tên chương: {e}", file=sys.stderr)
+    return titles
+
+
+def _body_chapter_marks(
+    body: list[tuple[str, str]],
+    turn_times: list[float],
+    video_chapters: list[dict],
+    llm: LLMClient | None,
+) -> dict[int, str]:
+    """{chỉ số lượt trong body: tên chương} cho các chương YouTube nằm trong đoạn đã chọn."""
+    if not video_chapters or len(turn_times) != len(body) or not body:
+        return {}
+    lo, hi = turn_times[0] - 1.0, turn_times[-1]
+    picked = [c for c in video_chapters if lo <= float(c.get("start_time") or 0) <= hi]
+    if len(picked) < 2:
+        return {}
+    titles = _translate_chapter_titles([str(c.get("title") or "").strip() for c in picked], llm)
+    marks: dict[int, str] = {}
+    for chap, title in zip(picked, titles):
+        start = float(chap.get("start_time") or 0)
+        idx = next((i for i, t in enumerate(turn_times) if t >= start - 1.0), None)
+        if idx is not None and idx not in marks and title:
+            marks[idx] = title
+    return marks
+
+
+def _locate_body_turns(
+    body: list[tuple[str, str]],
+    episode_bodies: list[list[tuple[str, str]]],
+) -> list[tuple[int, int] | None]:
+    """Vị trí (tập, chỉ số lượt) của từng lượt body sau khi split_into_episodes có thể cắt lượt dài."""
+    pieces = [(e, j, re.sub(r"\s+", "", t)) for e, ep in enumerate(episode_bodies) for j, (_, t) in enumerate(ep)]
+    out: list[tuple[int, int] | None] = []
+    p = 0
+    for _, text in body:
+        if p >= len(pieces):
+            out.append(None)
+            continue
+        out.append((pieces[p][0], pieces[p][1]))
+        target = len(re.sub(r"\s+", "", text))
+        consumed = 0
+        while p < len(pieces) and consumed < target:
+            consumed += len(pieces[p][2])
+            p += 1
+    return out
+
+
 def build_full_podcast_turns(
     vi_turns: list[tuple[str, str]],
     title_vi: str,
@@ -222,9 +515,12 @@ def build_full_podcast_turns(
     speed: float = 1.15,
     target_minutes: float = 40.0,
     max_mb: float = 45.0,
-    bitrate_kbps: int = 192,
+    bitrate_kbps: int | None = None,
     llm: LLMClient | None = None,
     add_critique: bool = True,
+    turn_times: list[float] | None = None,
+    video_chapters: list[dict] | None = None,
+    chapter_marks: list[dict[int, str]] | None = None,
 ) -> list[list[tuple[str, str]]]:
     """Dựng danh sách tập, mỗi tập là [(speaker_id, text)] sẵn sàng render.
 
@@ -234,16 +530,21 @@ def build_full_podcast_turns(
 
     Chương phản biện được đặt ở CUỐI mỗi tập với nội dung của chính tập đó, để
     mỗi tập tự đứng được; tập cuối bổ sung phần tổng kết toàn bộ.
+
+    turn_times (mốc gốc của từng lượt, khớp 1-1 với vi_turns) + video_chapters
+    cho phép đặt chapter theo chương YouTube: nếu truyền list `chapter_marks`,
+    nó được điền {chỉ số lượt trong tập: tên chương} cho từng tập.
     """
     video_info = video_info or {}
-    from ebook_translator.core.article import clean_text_for_tts
 
-    body = [
-        (sid, clean_text_for_tts(text).strip())
-        for sid, text in vi_turns
+    pairs = [
+        (sid, clean_text_for_tts(text).strip(), (turn_times[i] if turn_times and len(turn_times) == len(vi_turns) else None))
+        for i, (sid, text) in enumerate(vi_turns)
         if text and text.strip()
     ]
-    body = [(sid, text) for sid, text in body if text]
+    pairs = [(sid, text, t) for sid, text, t in pairs if text]
+    body = [(sid, text) for sid, text, _ in pairs]
+    body_times = [t for _, _, t in pairs] if all(t is not None for _, _, t in pairs) else []
     if not body:
         return []
 
@@ -263,8 +564,22 @@ def build_full_podcast_turns(
     if not episodes:
         return []
 
+    # Chương YouTube → chỉ số lượt trong từng tập (lời dẫn Host chiếm lượt 0).
+    per_episode_marks: list[dict[int, str]] = [{} for _ in episodes]
+    marks = _body_chapter_marks(body, body_times, video_chapters or [], llm) if body_times else {}
+    if marks:
+        where = _locate_body_turns(body, episodes)
+        for body_idx, title in marks.items():
+            loc = where[body_idx] if body_idx < len(where) else None
+            if loc is not None:
+                per_episode_marks[loc[0]][loc[1] + 1] = title
+    if chapter_marks is not None:
+        chapter_marks.clear()
+        chapter_marks.extend(per_episode_marks)
+
     n = len(episodes)
     channel = video_info.get("channel") or ""
+    cast_line = cast_intro_line(speaker_plan)
     out: list[list[tuple[str, str]]] = []
 
     for i, ep_body in enumerate(episodes, 1):
@@ -273,20 +588,24 @@ def build_full_podcast_turns(
 
         # 1. Lời dẫn mở đầu (giọng Host)
         part_phrase = f", phần {i} trên {n}" if n > 1 else ""
-        cast_line = ""
-        if speaker_plan and speaker_plan.is_multi:
-            names = [s.display for s in speaker_plan.speakers]
-            if len(names) == 2:
-                cast_line = f" Nội dung là cuộc trò chuyện giữa {names[0]} và {names[1]}."
-            elif names:
-                cast_line = f" Nội dung có sự tham gia của {', '.join(names)}."
         source_line = f" từ kênh {channel}" if channel else ""
+        seed = f"{title_vi}|{i}"
+        greeting = _pick(seed, (
+            f"Xin chào các bạn, tôi là {reader_name}.",
+            f"Chào bạn, {reader_name} đây.",
+            f"Rất vui được gặp lại các bạn, tôi là {reader_name}.",
+        ))
+        plan_line = (
+            _pick(seed, (
+                "Phần đầu là toàn văn nội dung gốc; cuối tập tôi sẽ chia sẻ vài góc nhìn phản biện và mở rộng.",
+                "Chúng ta nghe trọn nội dung gốc trước, rồi cuối tập tôi sẽ bình luận vài điểm đáng bàn.",
+                "Tập này giữ nguyên nội dung gốc; phần cuối là vài suy nghĩ phản biện của tôi.",
+            ))
+            if add_critique else "Chúng ta cùng nghe trọn vẹn nội dung gốc."
+        )
         intro = (
-            f"Xin chào các bạn, tôi là {reader_name}. "
-            f"Hôm nay chúng ta cùng nghe trọn vẹn nội dung: {title_vi}{part_phrase}{source_line}."
-            f"{cast_line} "
-            f"Phần đầu là toàn văn nội dung gốc, và ở cuối tập tôi sẽ chia sẻ một vài "
-            f"góc nhìn phản biện cùng những mở rộng đáng suy ngẫm. Chúng ta bắt đầu."
+            f"{greeting} Hôm nay là {title_vi}{part_phrase}{source_line}.{cast_line} "
+            f"{plan_line} Chúng ta bắt đầu."
         )
         turns.append((HOST_SPEAKER_ID, intro))
 
@@ -296,11 +615,12 @@ def build_full_podcast_turns(
         # 3. Chương phản biện & mở rộng (giọng Host)
         if add_critique:
             ep_text = "\n\n".join(t for _, t in ep_body)
-            transition = (
-                f"Vâng, đó là toàn bộ nội dung gốc"
-                f"{' của phần ' + str(i) if n > 1 else ''}. "
-                f"Bây giờ, tôi là {reader_name}, xin chia sẻ vài góc nhìn phản biện và mở rộng."
-            )
+            part_suffix = f" của phần {i}" if n > 1 else ""
+            transition = _pick(seed, (
+                f"Vâng, đó là toàn bộ nội dung gốc{part_suffix}. Bây giờ tôi xin chia sẻ vài góc nhìn phản biện và mở rộng.",
+                f"Nội dung gốc{part_suffix} đến đây là hết. Giờ là phần bình luận của tôi.",
+                f"Chúng ta vừa nghe xong nội dung gốc{part_suffix}. Tôi muốn dành vài phút để bàn thêm về nó.",
+            ))
             turns.append((HOST_SPEAKER_ID, transition))
             try:
                 critique = generate_critique_section(
@@ -311,6 +631,7 @@ def build_full_podcast_turns(
                     part_label=part_label,
                     is_final=(i == n),
                     llm=llm,
+                    target_chars=critique_target_chars(len(ep_text)),
                 )
                 if critique:
                     turns.append((HOST_SPEAKER_ID, critique))
@@ -326,16 +647,48 @@ def build_full_podcast_turns(
     return out
 
 
+def full_podcast_chapters(
+    turn_starts: list[tuple[str, float]],
+    marks: dict[int, str] | None = None,
+) -> list[tuple[float, str]]:
+    """Chapter cho một tập Podcast Đầy Đủ: lời dẫn → nội dung gốc → phản biện.
+
+    Nội dung gốc do các giọng S1/S2... đọc, còn lời dẫn và phản biện do HOST
+    đọc, nên ranh giới chương chính là chỗ đổi giữa HOST và người nói gốc.
+    `marks` ({chỉ số lượt: tên chương YouTube}) chia nhỏ phần nội dung gốc.
+    """
+    chapters: list[tuple[float, str]] = []
+    seen_body = False
+    for i, (sid, start) in enumerate(turn_starts):
+        if i == 0 and sid == HOST_SPEAKER_ID:
+            chapters.append((0.0, "Giới thiệu"))
+        elif sid != HOST_SPEAKER_ID and not seen_body:
+            chapters.append((start, (marks or {}).get(i, "Nội dung gốc")))
+            seen_body = True
+        elif sid != HOST_SPEAKER_ID and marks and i in marks:
+            chapters.append((start, marks[i]))
+        elif sid == HOST_SPEAKER_ID and seen_body:
+            chapters.append((start, "Góc nhìn phản biện & mở rộng"))
+            break
+    return chapters
+
+
 def render_full_podcast_episodes(
     episodes: list[list[tuple[str, str]]],
     base_output: Path,
     voice_map: dict[str, str],
     engine: str | None = None,
     speed: float = 1.15,
-    bitrate: str = "192k",
+    bitrate: str | None = None,
     progress: Callable[[int, int, int, int], None] | None = None,
+    chapter_marks: list[dict[int, str]] | None = None,
+    cast_notes: list[str] | None = None,
 ) -> list[Path]:
-    """Render từng tập ra MP3, trả về danh sách file đã tạo thành công."""
+    """Render từng tập ra MP3, trả về danh sách file đã tạo thành công.
+
+    chapter_marks: kết quả `build_full_podcast_turns(chapter_marks=...)` để đặt
+    chapter theo chương YouTube. cast_notes: dòng dàn vai ghi vào show notes.
+    """
     paths = episode_output_paths(Path(base_output), len(episodes))
     done: list[Path] = []
 
@@ -348,6 +701,7 @@ def render_full_podcast_episodes(
             if progress:
                 progress(_i, len(episodes), cur, total)
 
+        turn_starts: list[tuple[str, float]] = []
         ok = render_multivoice(
             turns=turns,
             output_path=out_path,
@@ -357,8 +711,22 @@ def render_full_podcast_episodes(
             bitrate=bitrate,
             fallback=True,
             progress=_prog if progress else None,
+            turn_starts=turn_starts,
+            silence_turn=natural_turn_gap,
         )
         if ok and out_path.exists():
+            marks = chapter_marks[i - 1] if chapter_marks and len(chapter_marks) >= i else None
+            chapters = full_podcast_chapters(turn_starts, marks)
+            if chapters and write_mp3_chapters(out_path, chapters):
+                print(f"📑 Đã ghi {len(chapters)} chapter vào {out_path.name}")
+            else:
+                chapters = []
+            if chapters or cast_notes:
+                write_episode_notes(out_path, chapters=chapters or None, cast=cast_notes)
+            qa = audio_qa(out_path, script_text=" ".join(t for _, t in turns), engine=engine, speed=speed)
+            print(f"🔎 [QA] {out_path.name}: {format_audio_qa(qa)}")
+            if not qa["ok"]:
+                print(f"⚠️ [QA] Tập {i} có dấu hiệu mất/lặp nội dung — nên nghe kiểm tra.", file=sys.stderr)
             ensure_under_telegram_limit(out_path)
             done.append(out_path)
         else:
@@ -383,51 +751,65 @@ def generate_podcast_script(
     reader_name = get_reader_name(voice_code, engine=engine)
     llm = LLMClient()
     topic_term = "phân đoạn / chủ đề" if any(k in book_title.lower() for k in ["chương", "chapter", "đoạn", "bài viết"]) else "cuốn sách"
+    mode = "deep" if mode == "deep" else "quick"
+    min_chars, max_chars = PODCAST_TARGET_CHARS[mode]
 
+    # Nguồn dài: cô đọng bằng map-reduce thay vì cắt đầu/cuối. Bản cũ lấy 45k ký
+    # tự đầu + 35k cuối (deep) hoặc 15k đầu (quick), nên phần giữa sách bị bỏ.
+    source = condense_source(text, llm, PODCAST_SOURCE_MAX_CHARS[mode], book_title)
+
+    common_rules = (
+        f"- Xưng 'tôi là {reader_name}', gọi người nghe là 'các bạn' hoặc 'bạn'. Mở đầu chào và giới thiệu tên; "
+        f"kết thúc nhắc lại tên và chào tạm biệt.\n"
+        f"- Không đọc gạch đầu dòng hay số thứ tự; dùng câu chuyển tiếp để nối các ý thành một mạch.\n"
+        f"- Bỏ hoàn toàn quảng cáo nhà tài trợ, mã giảm giá, lời kêu gọi like/subscribe, quảng bá khóa học "
+        f"hay newsletter, lời nhắc link mô tả. Không nhắc tên nhà tài trợ.\n"
+        f"- Chỉ xuất văn bản thuần để máy đọc: không [Nhạc nền], không (Host:), không ** hay #.\n\n"
+        f"{spoken_style_rules()}"
+    )
     if mode == "deep":
-        print(f"🧠 Đang dùng AI ({llm.model}) biên soạn Kịch bản Podcast Chuyên Sâu (Deep Dive, 20-30p) với Host [{reader_name}]...")
+        print(f"🧠 Đang dùng AI ({llm.model}) biên soạn Kịch bản Podcast Chuyên Sâu (~25p) với Host [{reader_name}]...")
         system_prompt = (
-            f"Bạn là một Podcast Producer và Host chuyên nghiệp hàng đầu về kinh doanh, phát triển bản thân và tư duy học thuật.\n"
-            f"Tên của bạn (Host / Người dẫn chương trình) là: {reader_name}.\n"
-            f"Nhiệm vụ của bạn là chuyển đổi toàn bộ tài liệu sau thành một KỊCH BẢN NÓI ĐƠN THOẠI CHUYÊN SÂU (DEEP-DIVE PODCAST SCRIPT) kéo dài khoảng 20-30 phút nghe (khoảng 6.500 - 8.500 ký tự tiếng Việt).\n\n"
-            f"Nguyên tắc biên kịch Podcast Chuyên Sâu:\n"
-            f"1. VĂN NÓI ĐỐI THOẠI & ĐẬM CHẤT HOST: Xưng hô 'tôi là {reader_name}' và 'các bạn' hoặc 'bạn'. Có nhịp điệu phong phú, câu hỏi phản tư, ngắt nghỉ tự nhiên. Mở đầu bằng lời chào ấm áp, giới thiệu tên mình ({reader_name}) và dẫn dắt vào chủ đề một cách lôi cuốn. Kết thúc cũng nhắc lại tên ({reader_name}) và chào tạm biệt.\n"
-            f"2. BẺ KHÓA TOÀN DIỆN CÁC TRỤ CỘT TƯ DUY: Tuyệt đối không tóm tắt hời hợt; hãy lần lượt đi sâu vào từng luận điểm và bài học lớn của {topic_term} '{book_title}'. Giải thích cặn kẽ: CƠ CHẾ hoạt động (Mechanism), VÌ SAO nó đúng, và các VÍ DỤ / CASE-STUDY thực tế từ tài liệu.\n"
-            f"3. TÍCH HỢP SHORTFORM NOTES (PHẢN BIỆN & ĐỐI CHIẾU ĐA CHIỀU): Mổ xẻ các điểm mù/giới hạn của tác giả/diễn giả (khi nào lời khuyên này phản tác dụng?), liên kết đối chiếu với các trường phái khác, và đánh giá tính ứng dụng trong kỷ nguyên số & AI hiện nay.\n"
-            f"4. KHUNG THỰC THI & HEURISTICS (DO & DON'T): Phân tích cụ thể các nguyên tắc 'Việc CẦN LÀM' vs 'Bẫy CẦN TRÁNH' và đặt ra câu hỏi tự kiểm toán (Self-Audit) để người nghe tự soi chiếu vào công việc và đời sống.\n"
-            f"5. MẠCH KỂ CHUYỆN LIỀN MẠCH (NARRATIVE FLOW): Tuyệt đối KHÔNG đọc gạch đầu dòng khô khan hay số thứ tự máy móc. Dùng nghệ thuật dẫn chuyện và câu chuyển tiếp mềm mại để xâu chuỗi toàn bộ tập Podcast thành một dòng chảy tri thức hấp dẫn từ đầu đến cuối.\n"
-            f"6. LOẠI BỎ QUẢNG CÁO & KÊU GỌI: Bỏ hoàn toàn mọi đoạn quảng cáo nhà tài trợ, mã giảm giá, lời mời dùng thử sản phẩm, kêu gọi like/subscribe/bấm chuông, quảng bá khóa học hay newsletter của diễn giả, và lời nhắc link trong phần mô tả. Không nhắc lại tên nhà tài trợ. Nếu một đoạn chỉ là quảng cáo, bỏ hẳn và nối mạch nội dung liền trước và sau cho tự nhiên.\n"
-            f"7. ĐỊNH DẠNG ĐẦU RA: CHỈ XUẤT VĂN BẢN THUẦN ĐỂ ĐỌC (Plain text), không chứa các ký tự định dạng sân khấu như [Nhạc nền], (Host:), in đậm ** hay ký tự markdown #."
+            f"Bạn là host podcast tiếng Việt về sách và ý tưởng, tên {reader_name}. Viết KỊCH BẢN ĐỘC THOẠI CHUYÊN SÂU "
+            f"khoảng 20-30 phút nghe ({min_chars:,} - {max_chars:,} ký tự).\n\n"
+            f"Nội dung:\n"
+            f"- Đi lần lượt qua các luận điểm lớn của {topic_term} '{book_title}'. Với mỗi luận điểm: nó nói gì, "
+            f"vì sao tác giả cho là đúng (cơ chế), và ví dụ / số liệu / câu chuyện cụ thể trong tài liệu.\n"
+            f"- Có một phần phản biện: khi nào lời khuyên không áp dụng được hoặc phản tác dụng, và giả định ngầm "
+            f"của tác giả. Nói rõ đây là góc nhìn của bạn.\n"
+            f"- Kết bằng vài việc nên làm / nên tránh và 2-3 câu hỏi để người nghe tự soi vào công việc, đời sống.\n\n"
+            f"Quy tắc chung:\n{common_rules}"
         )
-        # Nếu tài liệu rất dài (như toàn bộ ebook > 80.000 ký tự), lấy mẫu thông minh đầu và cuối để bao quát
-        sample_text = text[:80000] if len(text) <= 80000 else text[:45000] + "\n\n[... các chương tiếp theo ...]\n\n" + text[-35000:]
         prompt = (
-            f"Hãy chuyển đổi toàn bộ tài liệu sau của {topic_term} '{book_title}' thành một kịch bản Podcast Chuyên Sâu (Deep Dive) hoàn chỉnh (~6.500 - 8.500 ký tự) để máy đọc bằng giọng của Host {reader_name}:\n\n"
-            f"{sample_text}"
+            f"Tài liệu của {topic_term} '{book_title}'. Viết kịch bản podcast chuyên sâu "
+            f"({min_chars:,} - {max_chars:,} ký tự) cho Host {reader_name}:\n\n{source}"
         )
         max_tokens = 8192
     else:
-        print(f"🧠 Đang dùng AI ({llm.model}) biên soạn Kịch bản Podcast Tinh Gọn (Quick Listen, 8-12p) với Host [{reader_name}]...")
+        print(f"🧠 Đang dùng AI ({llm.model}) biên soạn Kịch bản Podcast Nhanh (~10p) với Host [{reader_name}]...")
         system_prompt = (
-            f"Bạn là một Podcast Producer và Host chuyên nghiệp hàng đầu về kinh doanh, phát triển bản thân và tư duy.\n"
-            f"Tên của bạn (Host / Người dẫn chương trình) là: {reader_name}.\n"
-            f"Nhiệm vụ của bạn là chuyển đổi bản tóm tắt thành một KỊCH BẢN NÓI ĐƠN THOẠI TINH GỌN (EXPRESS PODCAST SCRIPT) kéo dài khoảng 8-12 phút nghe (tầm 2.500 - 3.500 ký tự tiếng Việt).\n\n"
-            f"Nguyên tắc biên kịch Podcast Tinh Gọn:\n"
-            f"1. VĂN NÓI TỰ NHIÊN & GIỚI THIỆU TÊN: Sử dụng văn phong gần gũi, xưng hô 'tôi là {reader_name}' và 'các bạn' hoặc 'bạn'. Có nhịp thở, câu cảm thán, câu hỏi tu từ. Ngay phần mở đầu hãy giới thiệu tên mình một cách tự nhiên (ví dụ: 'Chào mừng các bạn đã quay trở lại... Tôi là {reader_name}...'). Ở phần kết thúc cũng nhắc lại tên ({reader_name}) và chào tạm biệt.\n"
-            f"2. BÁM SÁT NỘI DUNG CHÍNH: Tập trung 100% vào nội dung cốt lõi của {topic_term} '{book_title}', đúc kết 2-3 bài học đắt giá nhất. Tuyệt đối KHÔNG đưa vào các ví dụ lạc đề không liên quan.\n"
-            f"3. HOOK MỞ ĐẦU: Bắt đầu bằng một câu hỏi gợi mở, một nghịch lý hoặc câu chuyện gây tò mò thay vì đọc tiêu đề khô khan.\n"
-            f"4. ĐIỂM CHẠM THỰC TẾ: Không đọc danh sách gạch đầu dòng; hãy xâu chuỗi các ý tưởng thành một câu chuyện có dòng chảy mạch lạc.\n"
-            f"5. KẾT THÚC HÀNH ĐỘNG: Đúc kết 1 hành vi cụ thể có thể làm ngay hôm nay kèm lời chào ấm áp, truyền cảm hứng từ {reader_name}.\n"
-            f"6. LOẠI BỎ QUẢNG CÁO & KÊU GỌI: Bỏ hoàn toàn mọi đoạn quảng cáo nhà tài trợ, mã giảm giá, lời mời dùng thử sản phẩm, kêu gọi like/subscribe/bấm chuông, quảng bá khóa học hay newsletter của diễn giả, và lời nhắc link trong phần mô tả. Không nhắc lại tên nhà tài trợ. Nếu một đoạn chỉ là quảng cáo, bỏ hẳn và nối mạch nội dung liền trước và sau cho tự nhiên.\n"
-            f"7. ĐỊNH DẠNG ĐẦU RA: CHỈ XUẤT VĂN BẢN THUẦN ĐỂ ĐỌC (Plain text), không chứa các ký tự định dạng sân khấu như [Nhạc nền], (Host nói:), in đậm ** hay # markdown."
+            f"Bạn là host podcast tiếng Việt về sách và ý tưởng, tên {reader_name}. Viết KỊCH BẢN ĐỘC THOẠI NGẮN "
+            f"khoảng 8-12 phút nghe ({min_chars:,} - {max_chars:,} ký tự).\n\n"
+            f"Nội dung:\n"
+            f"- Mở bằng một câu hỏi, nghịch lý hoặc câu chuyện có trong tài liệu, không đọc tiêu đề khô khan.\n"
+            f"- Chọn 2-3 ý quan trọng nhất của {topic_term} '{book_title}'; mỗi ý có một ví dụ cụ thể từ tài liệu. "
+            f"Không đưa ví dụ ngoài tài liệu.\n"
+            f"- Kết bằng MỘT việc cụ thể người nghe có thể làm ngay hôm nay.\n\n"
+            f"Quy tắc chung:\n{common_rules}"
         )
         prompt = (
-            f"Hãy chuyển đổi tài liệu tóm tắt sau của {topic_term} '{book_title}' thành một kịch bản Podcast Tinh Gọn hoàn chỉnh để máy đọc bằng giọng nói của Host {reader_name}:\n\n"
-            f"{text[:15000]}"
+            f"Tài liệu của {topic_term} '{book_title}'. Viết kịch bản podcast ngắn "
+            f"({min_chars:,} - {max_chars:,} ký tự) cho Host {reader_name}:\n\n{source}"
         )
         max_tokens = 4500
 
-    script = llm.complete(system=system_prompt, messages=[{"role": "user", "content": prompt}], max_tokens=max_tokens)
+    script = llm.complete(
+        system=system_prompt,
+        messages=[{"role": "user", "content": prompt}],
+        max_tokens=max_tokens,
+        temperature=PODCAST_SCRIPT_TEMPERATURE,
+    )
+    script = revise_script_if_needed(script, llm, system_prompt, min_chars, max_chars, max_tokens)
 
     # Dọn dẹp các ký tự định dạng markdown thừa nếu có
     script = strip_stage_directions(script)
@@ -440,146 +822,6 @@ def generate_podcast_script(
         print(f"⚠️ Phát hiện vòng lặp suy thoái (repetition loop) trong kịch bản do LLM sinh ra! Đã khử {len(script) - len(clean_script)} ký tự lặp.", file=sys.stderr)
     return clean_script
 
-
-def call_vieneu_tts(
-    text: str,
-    output_path: Path,
-    voice: str = "Minh Quân",
-    ref_audio: str | Path | None = None,
-    speed: float = 1.0,
-) -> bool:
-    """Tổng hợp giọng nói bằng VieNeu-TTS v3 Turbo on-device (48kHz) và xuất file MP3 studio chất lượng cao."""
-    try:
-        from vieneu import Vieneu
-    except ImportError:
-        print("❌ Chưa cài đặt thư viện vieneu. Vui lòng chạy: pip install vieneu", file=sys.stderr)
-        return False
-
-    print(f"🎙️ [VieNeu-TTS v3 Turbo] Khởi tạo mô hình on-device (48kHz)...")
-    try:
-        vieneu_model = Vieneu()
-    except Exception as e:
-        print(f"❌ Lỗi khởi tạo VieNeu model: {e}", file=sys.stderr)
-        return False
-
-    target_voice = resolve_voice_code(voice, engine="vieneu")
-    print(f"🔊 [VieNeu] Đang tổng hợp giọng nói ({len(text)} ký tự) với Host [{target_voice}]...")
-    start_t = time.time()
-
-    try:
-        if ref_audio and Path(ref_audio).exists():
-            print(f"🧬 [VieNeu] Đang thực hiện Voice Cloning tức thì từ audio mẫu: {ref_audio}")
-            audio = vieneu_model.infer(text, ref_audio=str(ref_audio), denoise=True)
-        else:
-            audio = vieneu_model.infer(text, voice=target_voice)
-    except Exception as e:
-        print(f"❌ Lỗi khi thực hiện infer trên VieNeu: {e}", file=sys.stderr)
-        return False
-
-    elapsed = time.time() - start_t
-    audio_dur = len(audio) / 48000
-    rtf = elapsed / audio_dur if audio_dur > 0 else 0
-    print(f"⚡ [VieNeu] Xử lý xong {audio_dur:.1f}s audio trong {elapsed:.2f}s (RTF: {rtf:.3f})")
-
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp_wav:
-        tmp_wav_path = Path(tmp_wav.name)
-
-    try:
-        vieneu_model.save(audio, str(tmp_wav_path))
-
-        # Sử dụng FFmpeg để chuẩn hóa, lọc âm và áp dụng tốc độ (atempo) sang MP3 192k 48kHz
-        cmd = ["ffmpeg", "-y", "-i", str(tmp_wav_path)]
-        if abs(speed - 1.0) > 0.01:
-            cmd.extend(["-filter:a", f"atempo={speed}"])
-        cmd.extend(["-b:a", "192k", "-ar", "48000", str(output_path)])
-
-        proc = subprocess.run(cmd, capture_output=True, text=True)
-        if proc.returncode != 0:
-            print(f"⚠️ Cảnh báo FFmpeg: {proc.stderr}. Đang lưu trực tiếp file WAV...", file=sys.stderr)
-            vieneu_model.save(audio, str(output_path.with_suffix(".wav")))
-            return True
-
-        print(f"🎉 Đã tạo thành công file Podcast MP3 (VieNeu 48kHz, {speed}x): {output_path}")
-        return True
-    finally:
-        tmp_wav_path.unlink(missing_ok=True)
-
-
-def call_vbee_tts(
-    text: str,
-    output_path: Path,
-    app_id: str,
-    token: str,
-    voice_code: str = "hn_female_maiphuong_vdts_48k-fhg",
-    speed: float = 1.15,
-) -> bool:
-    """Gọi Vbee TTS API để sinh file âm thanh MP3 (Dự phòng cloud)."""
-    headers = {
-        "Content-Type": "application/json",
-        "Authorization": f"Bearer {token}",
-    }
-
-    payload = {
-        "app_id": app_id,
-        "response_type": "indirect",
-        "callback_url": "https://httpbin.org/post",
-        "input_text": text,
-        "voice_code": voice_code,
-        "audio_type": "mp3",
-        "bitrate": 128,
-        "speed_rate": speed,
-    }
-
-    print(f"🎙️ Đang gửi kịch bản ({len(text)} ký tự) tới Vbee API với giọng [{voice_code}]...")
-    try:
-        res = requests.post(VBEE_TTS_URL, headers=headers, json=payload, timeout=30)
-        data = res.json()
-    except Exception as e:
-        print(f"❌ Lỗi kết nối tới Vbee API: {e}", file=sys.stderr)
-        return False
-
-    if data.get("status") != 1 or "result" not in data or "request_id" not in data["result"]:
-        print(f"❌ Vbee API trả về lỗi: {data}", file=sys.stderr)
-        return False
-
-    request_id = data["result"]["request_id"]
-    print(f"⏳ Đang render audio trên Vbee (Request ID: {request_id})...")
-
-    status_url = f"{VBEE_TTS_URL}/{request_id}"
-    start_time = time.time()
-
-    while time.time() - start_time < 360:
-        time.sleep(6)
-        try:
-            status_res = requests.get(status_url, headers=headers, timeout=15)
-            status_data = status_res.json()
-        except Exception:
-            continue
-
-        res_info = status_data.get("result", {})
-        status = res_info.get("status")
-        progress = res_info.get("progress", 0)
-
-        if status == "SUCCESS":
-            audio_url = res_info.get("audio_link")
-            print(f"✅ Render Vbee thành công! Đang tải file MP3...")
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            with requests.get(audio_url, stream=True) as stream_res:
-                stream_res.raise_for_status()
-                with open(output_path, "wb") as f:
-                    for chunk in stream_res.iter_content(chunk_size=16384):
-                        f.write(chunk)
-            print(f"🎉 Đã lưu file Podcast MP3: {output_path}")
-            return True
-        elif status == "FAILED":
-            print(f"❌ Render thất bại từ Vbee: {status_data}", file=sys.stderr)
-            return False
-        else:
-            print(f"   ⏳ Đang xử lý âm thanh ({progress}%)...")
-
-    print("❌ Hết thời gian chờ kết quả từ Vbee.", file=sys.stderr)
-    return False
 
 
 def extract_text_from_file(path: Path) -> str:
@@ -600,20 +842,6 @@ def extract_text_from_file(path: Path) -> str:
             print(f"Lỗi đọc EPUB: {e}, thử đọc dạng text...", file=sys.stderr)
     return path.read_text(encoding="utf-8", errors="ignore")
 
-
-def clean_text_for_tts(text: str) -> str:
-    """Làm sạch các ký tự cú pháp markdown để giọng đọc AI đọc trơn tru và tự nhiên."""
-    from ebook_translator.core.tts import sanitize_repetitions
-    text = sanitize_repetitions(text)
-    cleaned = re.sub(r"\[([^\]]+)\]\([^\)]+\)", r"\1", text)
-    cleaned = re.sub(r"https?://\S+", "", cleaned)
-    cleaned = re.sub(r"^#{1,6}\s*", "", cleaned, flags=re.MULTILINE)
-    cleaned = cleaned.replace("**", "").replace("*", "").replace("`", "")
-    cleaned = re.sub(r"^>\s*", "", cleaned, flags=re.MULTILINE)
-    cleaned = re.sub(r"^[-\*_]{3,}\s*$", "", cleaned, flags=re.MULTILINE)
-    cleaned = re.sub(r"^[-•]\s*", "", cleaned, flags=re.MULTILINE)
-    cleaned = re.sub(r"\n{2,}", "\n\n", cleaned)
-    return cleaned.strip()
 
 
 def create_podcast_for_book(

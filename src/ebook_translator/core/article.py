@@ -39,6 +39,7 @@ try:
         get_reader_name,
         load_env,
         resolve_voice_code,
+        strip_caption_tags,
     )
 except ImportError:
     try:
@@ -59,6 +60,7 @@ except ImportError:
         resolve_voice_code = lambda v, engine=None: v or "maichi"
         get_reader_name = lambda v, engine=None: v or "Mai Chi"
         load_env = lambda p: {}
+    strip_caption_tags = lambda text: text or ""
 
 ENV_PATH = PROJECT_DIR / ".env"
 ARTICLES_DIR = PROJECT_DIR / "output" / "articles"
@@ -80,6 +82,13 @@ class ArticleContent:
     # Mô tả tiếng Việt các đoạn quảng cáo đã bị SponsorBlock cắt (rỗng nếu không cắt gì)
     sponsor_note: str = ""
     sponsor_removed_count: int = 0
+    # Chỉ có với nguồn YouTube: mô tả video, transcript có mốc thời gian (Cue),
+    # khoảng thời gian đã chọn và chapter gốc — dùng cho nhận giọng từ audio.
+    description: str = ""
+    video_id: str = ""
+    cues: list = field(default_factory=list)
+    time_ranges: list = field(default_factory=list)
+    video_chapters: list = field(default_factory=list)
 
     @property
     def is_chapter(self) -> bool:
@@ -124,6 +133,7 @@ class TranslatedArticle:
     tags: list[str] = field(default_factory=list)
     md_path: Path | None = None
     audio_path: Path | None = None
+    key_points: list[str] = field(default_factory=list)
 
     @property
     def tags_str(self) -> str:
@@ -322,17 +332,112 @@ NGUYÊN TẮC DỊCH THUẬT:
 
 # ── Dịch theo lượt nói, giữ nguyên ranh giới người nói ──
 
+# Lời thoại sẽ được MÁY ĐỌC thành tiếng: khác prompt dịch bài báo ở chỗ không
+# chèn "(English term)" (TTS đọc to cả phần trong ngoặc), không tiêu đề/markdown,
+# và giữ xưng hô nhất quán theo bảng vai.
+DIALOGUE_TRANSLATE_SYSTEM_PROMPT = """\
+Bạn là dịch giả lồng tiếng podcast, chuyển lời thoại tiếng Anh sang tiếng Việt để MÁY ĐỌC thành tiếng.
+
+NGUYÊN TẮC:
+1. TRUNG THỰC: dịch đủ ý từng câu, không thêm quan điểm, không tóm tắt, không bỏ câu có nội dung.
+2. VĂN NÓI TỰ NHIÊN: câu gọn như người Việt nói chuyện. Bỏ từ đệm vô nghĩa (um, uh, you know, like, I mean, kind of) và chữ lặp do phụ đề tự động ("I I think" → "tôi nghĩ"), nhưng giữ sắc thái đùa, ngạc nhiên, do dự có chủ ý.
+3. THUẬT NGỮ: dùng từ tiếng Việt thông dụng; chỉ giữ tiếng Anh khi không có từ tương đương quen thuộc (tên sản phẩm, công ty, thương hiệu). KHÔNG chèn thuật ngữ gốc trong ngoặc — người nghe không nhìn thấy ngoặc.
+4. TÊN RIÊNG: giữ nguyên chính tả gốc của tên người, công ty, sản phẩm; không phiên âm, không dịch.
+5. XƯNG HÔ: theo đúng bảng vai được cung cấp; mỗi người giữ một cách xưng hô nhất quán suốt cuộc trò chuyện.
+6. CHỈ xuất lời thoại thuần: không tiêu đề, không markdown, không ghi chú của người dịch, không nhãn âm thanh như [nhạc].
+"""
+
 _TURN_TAG = "@@T{idx}@@"
-_TURN_TAG_RE = re.compile(r"@@T(\d+)@@")
+_TURN_TAG_SPK = "@@T{idx}:{sid}@@"
+_TURN_TAG_RE = re.compile(r"@@T(\d+)(?::[A-Za-z0-9_]+)?@@")
 
 _TURN_TRANSLATE_SUFFIX = """
 
 QUY TẮC ĐẶC BIỆT VỀ DẤU PHÂN LƯỢT:
-- Văn bản được chia thành các lượt nói, mỗi lượt bắt đầu bằng một dấu dạng @@T0@@, @@T1@@, @@T2@@...
+- Văn bản được chia thành các lượt nói, mỗi lượt bắt đầu bằng một dấu dạng @@T0:S1@@, @@T1:S2@@... (số thứ tự lượt : mã người nói).
 - Hãy GIỮ NGUYÊN các dấu này, đúng số thứ tự, đúng vị trí đầu mỗi lượt, trong bản dịch.
 - KHÔNG thêm dấu mới, KHÔNG bỏ bớt dấu, KHÔNG đổi số thứ tự, KHÔNG dịch chính các dấu đó.
+- Mã người nói trong dấu cho biết AI đang nói — dùng nó để chọn xưng hô; KHÔNG viết mã hay tên người nói vào lời dịch.
 - Dịch đầy đủ toàn bộ nội dung giữa các dấu, không cắt xén.
 - KHÔNG xuất tiêu đề bài viết; chỉ xuất đúng các lượt nói đã đánh dấu."""
+
+_GENDER_ADDRESS = {"male": "anh", "female": "chị"}
+_NAME_STOPWORDS = frozenset({
+    "I", "I'm", "I've", "I'll", "I'd", "The", "And", "But", "So", "Yeah", "Yes", "No", "Okay", "OK",
+    "Oh", "Well", "Now", "Then", "This", "That", "What", "When", "Where", "Why", "How", "It", "It's",
+    "We", "You", "They", "He", "She", "My", "Our", "Your", "If", "In", "On", "At", "For", "Of", "To",
+    "Right", "Also", "Just", "Like", "Hey", "Hi", "Thanks", "Thank", "Good", "Great", "Let's",
+    "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday",
+})
+
+
+def dialogue_cast_sheet(speakers) -> str:
+    """Bảng vai + xưng hô dựng TẤT ĐỊNH từ giới tính/vai trò (không tốn lệnh gọi LLM)."""
+    rows = []
+    address = []
+    for sp in speakers or []:
+        sid = getattr(sp, "id", "")
+        name = getattr(sp, "name", "") or sid
+        gender = getattr(sp, "gender", "unknown")
+        role = "người dẫn" if getattr(sp, "role", "") == "host" else "khách"
+        g_vi = {"male": "nam", "female": "nữ"}.get(gender, "chưa rõ giới tính")
+        rows.append(f"- {sid}: {name} ({g_vi}, {role})")
+        address.append(f"{sid} → \"{_GENDER_ADDRESS.get(gender, 'bạn')}\"")
+    if not rows:
+        return ""
+    return (
+        "BẢNG VAI:\n" + "\n".join(rows) + "\n"
+        "XƯNG HÔ: mỗi người tự xưng \"tôi\". Khi gọi hoặc nhắc tới người đang trò chuyện cùng, dùng: "
+        + ", ".join(address)
+        + " (hoặc gọi thẳng tên). Nói với khán giả thì dùng \"các bạn\".\n"
+    )
+
+
+def extract_proper_nouns(texts: list[str], limit: int = 30) -> list[str]:
+    """Tên riêng hay gặp trong lời thoại tiếng Anh (để giữ chính tả thống nhất giữa các cụm)."""
+    counts: dict[str, int] = {}
+    for text in texts:
+        for m in re.finditer(r"\b[A-Z][a-zA-Z'’-]+(?:\s+[A-Z][a-zA-Z'’-]+){0,2}", text):
+            name = m.group(0).strip()
+            words = name.split()
+            while words and words[0] in _NAME_STOPWORDS:
+                words = words[1:]
+            if not words:
+                continue
+            name = " ".join(words)
+            before = text[:m.start()].rstrip()
+            sentence_start = not before or before[-1] in ".?!…\"“"
+            # Một từ viết hoa ở đầu câu thường chỉ là chữ đầu câu, không phải tên.
+            if len(words) == 1 and (sentence_start and name == m.group(0).strip()):
+                continue
+            counts[name] = counts.get(name, 0) + 1
+    ranked = sorted(
+        (n for n, c in counts.items() if c >= 2 or " " in n),
+        key=lambda n: (-counts[n], n),
+    )
+    return ranked[:limit]
+
+
+def _check_name_consistency(names: list[str], source: list[str], translated: list[str]) -> list[str]:
+    """Tên xuất hiện trong nguồn nhưng gần như biến mất ở bản dịch (có thể bị viết khác)."""
+    src = " ".join(source)
+    dst = " ".join(translated)
+    return [n for n in names if src.count(n) >= 2 and dst.count(n) * 2 < src.count(n)]
+
+
+def translate_video_title(title: str, llm: LLMClient) -> str:
+    """Tiêu đề video → tên tập podcast tiếng Việt (giữ tên riêng, không ngoặc)."""
+    try:
+        return llm.complete(
+            system=(
+                "Dịch tiêu đề video sau sang tiếng Việt tự nhiên, súc tích như tên một tập podcast. "
+                "Giữ nguyên tên người, công ty, sản phẩm. Không ngoặc, không giải thích, không dấu nháy."
+            ),
+            messages=[{"role": "user", "content": title}],
+            max_tokens=100,
+        ).strip().strip('"\'*#“”')
+    except Exception:
+        return title
 
 
 def translate_turns(
@@ -343,16 +448,21 @@ def translate_turns(
     author: str = "",
     max_chunk_chars: int = 10000,
     on_progress: Callable[[str, str], None] | None = None,
+    speakers=None,
 ) -> list[tuple[str, str]]:
     """Dịch danh sách lượt nói sang tiếng Việt, GIỮ NGUYÊN ranh giới người nói.
 
-    Ranh giới người nói được phát hiện trên transcript gốc (nhờ marker ">>"),
-    nhưng phần đọc lại là bản dịch tiếng Việt — nên phải dịch theo lượt thì ánh
-    xạ người nói ↔ giọng đọc mới còn đúng.
+    Ranh giới người nói được phát hiện trên transcript gốc, nhưng phần đọc lại
+    là bản dịch tiếng Việt — nên phải dịch theo lượt thì ánh xạ người nói ↔
+    giọng đọc mới còn đúng.
 
-    Mỗi lượt được đánh dấu @@Tn@@ và mô hình được yêu cầu giữ nguyên dấu. Nếu một
-    chunk trả về không đủ dấu, chunk đó được dịch lại từng lượt một; nếu vẫn hỏng
-    thì gộp cả chunk vào một lượt (mất ranh giới nhưng KHÔNG mất nội dung).
+    Mỗi lượt được đánh dấu @@Tn:Sx@@ và mô hình được yêu cầu giữ nguyên dấu. Nếu
+    một chunk trả về không đủ dấu, chunk đó được dịch lại từng lượt một; nếu vẫn
+    hỏng thì gộp cả chunk vào một lượt (mất ranh giới nhưng KHÔNG mất nội dung).
+
+    speakers (danh sách Speaker) cho phép dựng bảng vai + xưng hô; mọi cụm còn
+    nhận bảng tên riêng chung và 2 lượt cuối của cụm trước làm ngữ cảnh, để tên
+    và xưng hô không lệch giữa các cụm.
     """
     if not turns:
         return []
@@ -374,20 +484,41 @@ def translate_turns(
 
     print(f"🧠 Đang dịch {len(turns)} lượt nói theo {len(chunks)} cụm bằng AI ({llm.model})...")
 
-    def translate_one(text: str) -> str:
+    cast_sheet = dialogue_cast_sheet(speakers)
+    names = extract_proper_nouns([t for _, t in turns])
+    names_line = (
+        "TÊN RIÊNG (giữ nguyên đúng chính tả này): " + ", ".join(names) + "\n" if names else ""
+    )
+    header = (
+        f"Nguồn: '{title}'" + (f" — kênh '{author}'" if author else "") + "\n"
+        f"{cast_sheet}{names_line}"
+    )
+    system = DIALOGUE_TRANSLATE_SYSTEM_PROMPT
+
+    def translate_one(idx: int) -> str:
+        sid = turns[idx][0]
         return llm.complete(
-            system=ARTICLE_TRANSLATE_SYSTEM_PROMPT,
+            system=system,
             messages=[{
                 "role": "user",
                 "content": (
-                    f"Dịch trọn vẹn đoạn lời thoại sau sang tiếng Việt. "
-                    f"Chỉ trả về bản dịch, không thêm tiêu đề hay giải thích.\n\n{text}"
+                    f"{header}\nLượt này do {sid} nói. Dịch trọn vẹn đoạn lời thoại sau sang tiếng Việt. "
+                    f"Chỉ trả về bản dịch, không thêm tiêu đề hay giải thích.\n\n{turns[idx][1]}"
                 ),
             }],
             max_tokens=6000,
         ).strip()
 
     translated: dict[int, str] = {}
+
+    def context_block(first_idx: int) -> str:
+        prev = [i for i in range(max(0, first_idx - 2), first_idx) if translated.get(i)]
+        if not prev:
+            return ""
+        lines = "\n".join(
+            f"({turns[i][0]}) {turns[i][1][:400]}\n→ {translated[i][:400]}" for i in prev
+        )
+        return f"NGỮ CẢNH — các lượt ngay trước đã dịch (chỉ để tham khảo, KHÔNG dịch lại):\n{lines}\n\n"
 
     for c_idx, chunk in enumerate(chunks, 1):
         detail = f"Đang dịch cụm lời thoại {c_idx}/{len(chunks)}..."
@@ -397,18 +528,19 @@ def translate_turns(
 
         if len(chunk) == 1:
             idx = chunk[0]
-            translated[idx] = translate_one(turns[idx][1])
+            translated[idx] = translate_one(idx)
             continue
 
-        tagged = "\n\n".join(_TURN_TAG.format(idx=i) + " " + turns[i][1] for i in chunk)
+        tagged = "\n\n".join(
+            _TURN_TAG_SPK.format(idx=i, sid=turns[i][0]) + " " + turns[i][1] for i in chunk
+        )
         prompt = (
-            f"Dịch trọn vẹn phần lời thoại sau sang tiếng Việt:\n"
-            f"Tiêu đề nguồn: '{title}'\n"
-            f"Tác giả / kênh: '{author}'\n\n{tagged}"
+            f"{header}\n{context_block(chunk[0])}"
+            f"Dịch trọn vẹn phần lời thoại sau sang tiếng Việt:\n\n{tagged}"
         )
         try:
             res = llm.complete(
-                system=ARTICLE_TRANSLATE_SYSTEM_PROMPT + _TURN_TRANSLATE_SUFFIX,
+                system=system + _TURN_TRANSLATE_SUFFIX,
                 messages=[{"role": "user", "content": prompt}],
                 max_tokens=8000,
             ).strip()
@@ -429,7 +561,7 @@ def translate_turns(
         ok = True
         for idx in chunk:
             try:
-                translated[idx] = translate_one(turns[idx][1])
+                translated[idx] = translate_one(idx)
             except Exception as e:
                 print(f"   ⚠️ Lượt {idx} lỗi: {e}", file=sys.stderr)
                 ok = False
@@ -452,6 +584,10 @@ def translate_turns(
         body = (translated.get(idx) or "").strip()
         if body:
             out.append((speaker_id, body))
+
+    drifted = _check_name_consistency(names, [t for _, t in turns], [t for _, t in out])
+    if drifted:
+        print(f"   ⚠️ Tên riêng có thể bị viết khác trong bản dịch: {', '.join(drifted)}", file=sys.stderr)
     return out
 
 
@@ -586,34 +722,30 @@ def translate_article(
         except Exception:
             pass
 
-    # Tạo tóm tắt nhanh 1-2 câu kèm 1-2 hashtag chủ đề để làm caption/preview
+    # Tóm tắt 1-2 câu + 3-5 ý chính + hashtag. Đọc TOÀN BỘ bản dịch (trước đây
+    # chỉ 3.500 ký tự đầu nên tóm tắt chỉ phản ánh phần mở bài).
     if on_progress:
         on_progress("Đang đúc kết bản tóm tắt cốt lõi và chủ đề...", llm.model)
+    summary_source = content_vi
+    if len(summary_source) > SUMMARY_SOURCE_MAX_CHARS:
+        half = SUMMARY_SOURCE_MAX_CHARS // 2
+        summary_source = f"{content_vi[:half]}\n\n[…]\n\n{content_vi[-half:]}"
     summary_prompt = (
-        f"Hãy đọc nội dung bài viết sau và thực hiện 2 nhiệm vụ:\n"
-        f"1. Viết một tóm tắt ngắn gọn trong đúng 1-2 câu súc tích (khoảng 50-80 từ) "
-        f"đúc kết thông điệp cốt lõi nhất của bài viết. "
-        f"Đi thẳng vào nội dung chính, tuyệt đối không dùng câu rào đón như 'Thông điệp cốt lõi là...' hay 'Bài viết này...'.\n"
-        f"2. Gợi ý đúng 1-2 hashtag ngắn gọn liên quan mật thiết nhất đến chủ đề cốt lõi "
-        f"(tiếng Việt không dấu hoặc tiếng Anh, viết thường, có dấu #, ví dụ: #google #seo, #startup #quanly, #ai #tech).\n\n"
-        f"Định dạng trả về:\n"
-        f"Tóm tắt: <câu tóm tắt>\n"
-        f"Tags: <#tag1 #tag2>\n\n"
-        f"Nội dung bài viết:\n{content_vi[:3500]}"
+        f"Đọc toàn bộ nội dung sau và trả về đúng định dạng:\n"
+        f"Tóm tắt: <1-2 câu, 50-80 từ, thông điệp cốt lõi của CẢ bài; đi thẳng vào nội dung, "
+        f"không rào đón kiểu 'Bài viết này...'>\n"
+        f"Ý chính:\n- <ý 1>\n- <ý 2>\n- <ý 3, tối đa 5 ý; mỗi ý 1 câu, có số liệu/ví dụ cụ thể nếu bài có>\n"
+        f"Tags: <1-2 hashtag viết thường, tiếng Việt không dấu hoặc tiếng Anh, ví dụ #ai #startup>\n\n"
+        f"Chỉ dùng thông tin có trong nội dung, không thêm kiến thức ngoài.\n\n"
+        f"Nội dung:\n{summary_source}"
     )
     res_summary = llm.complete(
         system="Bạn là trợ lý đúc kết thông điệp sắc bén và gắn hashtag chủ đề chuẩn xác.",
         messages=[{"role": "user", "content": summary_prompt}],
-        max_tokens=500,
+        max_tokens=1500,
+        temperature=0.3,
     ).strip()
-
-    tags: list[str] = []
-    summary_vi = res_summary
-    if "Tags:" in res_summary or "tags:" in res_summary.lower():
-        parts = re.split(r"(?i)\n\s*tags:\s*", res_summary, maxsplit=1)
-        if len(parts) == 2:
-            summary_vi = re.sub(r"(?i)^tóm\s*tắt:\s*", "", parts[0].strip()).strip()
-            tags = extract_tags_from_text(parts[1])
+    summary_vi, key_points, tags = parse_summary_response(res_summary)
 
     if not tags:
         tags = generate_topic_tags(
@@ -639,6 +771,11 @@ def translate_article(
         meta_lines.append(f"**Nguồn:** [{article.domain}]({article.url})  ")
         meta_lines.append(f"**Thời gian trích xuất:** {time.strftime('%Y-%m-%d %H:%M:%S')}  \n")
         meta_lines.append(f"> 💡 **Tóm tắt cốt lõi:** {summary_vi}  ")
+        if key_points:
+            meta_lines.append(">")
+            meta_lines.append("> **Ý chính:**  ")
+            meta_lines += [f"> - {p}  " for p in key_points]
+            meta_lines.append(">")
         meta_lines.append(f"> 🏷️ **Chủ đề:** {tags_str}\n\n---\n\n")
         meta_header = "\n".join(meta_lines)
         full_md = meta_header + content_vi
@@ -653,13 +790,43 @@ def translate_article(
         char_count=len(content_vi),
         tags=tags,
         md_path=md_path,
+        key_points=key_points,
     )
+
+
+SUMMARY_SOURCE_MAX_CHARS = 120_000  # ~30k token: đủ cho gần như mọi bài/video
+
+
+def parse_summary_response(raw: str) -> tuple[str, list[str], list[str]]:
+    """Tách 'Tóm tắt: … / Ý chính: - … / Tags: …' → (tóm tắt, ý chính, tags)."""
+    text = (raw or "").strip()
+    tags: list[str] = []
+    m_tags = re.search(r"(?im)^\s*tags:\s*(.+)$", text)
+    if m_tags:
+        tags = extract_tags_from_text(m_tags.group(1))
+        text = text[: m_tags.start()].strip()
+
+    key_points: list[str] = []
+    m_points = re.search(r"(?im)^\s*ý\s*chính:\s*$", text)
+    if m_points:
+        block = text[m_points.end():]
+        key_points = [
+            re.sub(r"^\s*[-•*]\s*", "", ln).strip()
+            for ln in block.splitlines()
+            if re.match(r"^\s*[-•*]\s+\S", ln)
+        ][:5]
+        text = text[: m_points.start()].strip()
+
+    summary = re.sub(r"(?i)^tóm\s*tắt:\s*", "", text).strip()
+    return summary, key_points, tags
 
 
 def clean_text_for_tts(text: str) -> str:
     """Làm sạch các ký tự cú pháp markdown để giọng đọc AI đọc trơn tru và tự nhiên."""
+    # Bỏ nhãn âm thanh của phụ đề ([Music], [tiếng cười]...)
+    cleaned = strip_caption_tags(text)
     # Bỏ markdown links [text](url) -> text
-    cleaned = re.sub(r"\[([^\]]+)\]\([^\)]+\)", r"\1", text)
+    cleaned = re.sub(r"\[([^\]]+)\]\([^\)]+\)", r"\1", cleaned)
     # Bỏ URLs trần
     cleaned = re.sub(r"https?://\S+", "", cleaned)
     # Bỏ tiêu đề markdown #, ##, ###
@@ -732,6 +899,13 @@ def generate_article_audio(
     if success and output_path.exists():
         print(f"🎉 Đã tạo thành công Audio bài viết: {output_path}")
         translated.audio_path = output_path
+        if translated.summary_vi or translated.key_points:
+            try:
+                from ebook_translator.core.podcast_rss import write_episode_notes
+
+                write_episode_notes(output_path, summary=translated.summary_vi, key_points=translated.key_points)
+            except Exception as e:  # show notes là phụ, không làm hỏng audio
+                print(f"⚠️ Không ghi được show notes: {e}", file=sys.stderr)
         return output_path
 
     print(f"❌ Không thể tạo Audio bài viết cho {translated.title_vi}", file=sys.stderr)

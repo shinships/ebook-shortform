@@ -4,8 +4,8 @@
 Nhiệm vụ cốt lõi:
 1. DỊCH SÁCH TOÀN VĂN (Full Translation): Dịch trung thực toàn bộ sách tiếng Anh
    sang tiếng Việt với hệ thống thuật ngữ chuyên ngành (Glossary), chuẩn EPUB3 (.vi.epub).
-2. TÓM TẮT SÁCH CHUYÊN SÂU (Shortform Method): Phân tích luận đề cốt lõi, 3 trụ cột tư duy,
-   hệ thống Shortform Notes (liên kết chéo, phản biện, bối cảnh đương đại) và bảng Heuristics (_short.epub).
+2. TÓM TẮT SÁCH CHUYÊN SÂU (Shortform Method): mỗi bài giải thích vì sao / cơ chế / cách áp dụng,
+   kèm góc nhìn đối chiếu, giả định & giới hạn, bài tập, và tóm tắt 1 trang (_short.epub + .brief.json).
 3. MENU TƯƠNG TÁC 1-CHẠM (Inline Keyboard): Khi nhận file .epub/.pdf, bot gửi menu nút bấm
    để người dùng chọn ngay tác vụ mong muốn mà không cần gõ lệnh.
 4. INSTANT 1-PAGE BRIEF: Trích xuất và gửi bản tóm tắt điều hành 1 trang trực tiếp vào chat
@@ -60,6 +60,7 @@ from ebook_translator.core.youtube import (
     youtube_to_article,
 )
 from ebook_translator.recommender import CATEGORIES, SEED_RECOMMENDATIONS, book_recommender
+from ebook_translator import bot_menus as menus
 from generate_podcast import (
     PODCASTS_DIR,
     POPULAR_VOICES,
@@ -73,19 +74,28 @@ from generate_podcast import (
     generate_podcast_script,
     generate_critique_section,
     build_full_podcast_turns,
+    cast_notes_lines,
     render_full_podcast_episodes,
     get_reader_name,
     load_env,
     resolve_voice_code,
 )
-from ebook_translator.core.speakers import detect_speakers
+from ebook_translator.core.speakers import detect_video_speakers, video_info_for
 from ebook_translator.core.tts import (
+    assign_overflow_voices,
     pick_voices_for_cast,
     describe_cast,
     list_voices_by_gender,
     voice_gender,
     ensure_under_telegram_limit,
     estimate_duration_sec,
+    podcast_bitrate_kbps,
+    audio_qa,
+    format_audio_qa,
+    VBEE_POPULAR_VOICES,
+    DEFAULT_FALLBACK_VOICE_ZEROTTS,
+    DEFAULT_FALLBACK_VOICE_VIENEU,
+    DEFAULT_FALLBACK_VOICE_VBEE,
 )
 from ebook_translator.job_store import (
     DeliveryState,
@@ -107,6 +117,11 @@ PROCESSING_DIR = PROJECT_DIR / "processing"
 LOGS_DIR = PROJECT_DIR / "logs"
 COVERS_DIR = PROJECT_DIR / "covers"
 ARTICLES_DIR = OUTPUT_DIR / "articles"
+
+# Lệnh dùng được khi chưa có quyền (chỉ để xem hướng dẫn).
+PUBLIC_COMMANDS = frozenset({"/start", "/menu", "/help"})
+
+UNKNOWN_INPUT_HINT = "💡 Gửi file sách (.epub/.pdf/.md) hoặc link bài viết/YouTube — hoặc gõ /menu."
 
 VENV_BIN = PROJECT_DIR / ".venv-mac" / "bin"
 VENV_SUMMARIZE = VENV_BIN / "ebook-summarize"
@@ -466,7 +481,175 @@ class TelegramBookBot:
                 "text": f"{mark} {CATEGORY_LABELS_VI.get(cat, cat)}",
                 "callback_data": f"sb_cat:{cat}",
             }])
+        rows.append([menus.btn("‹ Quay lại", "nav:settings")])
         return text, {"inline_keyboard": rows}
+
+    # ── Menu /settings dùng chung (xem ebook_translator/bot_menus.py) ──
+
+    _ENGINE_DEFAULT_VOICE = {
+        "zerotts": DEFAULT_FALLBACK_VOICE_ZEROTTS,
+        "vieneu": DEFAULT_FALLBACK_VOICE_VIENEU,
+        "vbee": DEFAULT_FALLBACK_VOICE_VBEE,
+    }
+
+    @staticmethod
+    def _voices_for_engine(engine: str) -> dict[str, str]:
+        return {
+            "zerotts": ZEROTTS_POPULAR_VOICES,
+            "vieneu": VIENEU_POPULAR_VOICES,
+            "vbee": VBEE_POPULAR_VOICES,
+        }.get(engine, {})
+
+    def _current_reader_name(self) -> str:
+        engine = self.settings.get("engine", "zerotts")
+        voice = resolve_voice_code(self.settings.get("voice"), engine=engine)
+        return get_reader_name(voice, engine=engine)
+
+    def _apply_voice_engine(self, engine: str | None = None, voice: str | None = None) -> str:
+        """Đổi engine và/hoặc giọng theo MỘT quy tắc chung, trả về ghi chú cho người dùng.
+
+        - Chọn giọng thuộc engine khác → tự chuyển engine và nói rõ điều đó.
+        - Đổi engine → giữ giọng nếu hợp lệ với engine mới, không thì dùng giọng mặc định.
+        Trước đây /engine, nút setengine và setvoice mỗi chỗ làm một kiểu.
+        """
+        curr_engine = self.settings.get("engine", "zerotts")
+        notes: list[str] = []
+        if voice:
+            owner = next(
+                (e for e in ("zerotts", "vieneu", "vbee") if voice in self._voices_for_engine(e)),
+                curr_engine,
+            )
+            if owner != curr_engine:
+                notes.append(f"đã chuyển engine sang {menus.ENGINE_LABELS.get(owner, owner)}")
+            self.settings["engine"] = owner
+            self.settings["voice"] = voice
+        elif engine:
+            engine = engine.lower().strip()
+            self.settings["engine"] = engine
+            if self.settings.get("voice") not in self._voices_for_engine(engine):
+                self.settings["voice"] = self._ENGINE_DEFAULT_VOICE.get(engine, self.settings.get("voice"))
+                notes.append(f"giọng đổi thành {self._current_reader_name()}")
+        self._save_settings()
+        head = f"🗣 {self._current_reader_name()} · {menus.ENGINE_LABELS.get(self.settings['engine'], self.settings['engine'])}"
+        return head + (f" ({'; '.join(notes)})" if notes else "")
+
+    def _library_stems(self) -> list[str]:
+        epubs = [f for f in OUTPUT_DIR.glob("*.epub") if not f.name.startswith(".")]
+        epubs.sort(key=lambda f: f.stat().st_mtime, reverse=True)
+        return [f.stem for f in epubs]
+
+    def _render_screen(self, screen: str, arg: str = "") -> tuple[str, dict[str, Any]] | None:
+        """Dựng một màn hình menu. None nếu màn hình không tồn tại."""
+        s = self.settings
+        if screen == "main":
+            return menus.main_menu(menus.status_line(s, self._current_reader_name()))
+        if screen == "settings":
+            enabled, _ = self._sponsor_opts()
+            return menus.settings_menu(s, self._current_reader_name(), enabled)
+        if screen == "voice":
+            engine = s.get("engine", "zerotts")
+            current = resolve_voice_code(s.get("voice"), engine=engine)
+            return menus.voice_menu(engine, current, self._voices_for_engine(engine))
+        if screen == "engine":
+            return menus.engine_menu(s.get("engine", "zerotts"))
+        if screen == "speed":
+            return menus.speed_menu(float(s.get("podcast_speed", 1.15)))
+        if screen == "model":
+            return menus.model_menu(s.get("model", menus.MODEL_CHOICES[0][0]))
+        if screen == "mode":
+            return menus.mode_menu(s.get("default_mode", "ask"))
+        if screen == "sponsor":
+            return self._sponsor_panel()
+        if screen == "library":
+            page = int(arg) if arg.isdigit() else 0
+            return menus.library_menu(self._library_stems(), page)
+        return None
+
+    def _handle_menu_callback(self, query: dict[str, Any], data: str) -> None:
+        """Định tuyến callback nav:/set:/lib: của menu mới."""
+        query_id = query.get("id")
+        message = query.get("message", {})
+        chat = message.get("chat", {})
+        chat_id = chat.get("id")
+        msg_id = message.get("message_id")
+        thread_id = message.get("message_thread_id")
+        ns, _, rest = data.partition(":")
+        action, _, arg = rest.partition(":")
+
+        if ns == "nav" and action in ("bk", "bkmore", "pb", "pbmore"):
+            builders = {
+                "bk": menus.book_menu,
+                "bkmore": menus.book_more_menu,
+                "pb": menus.processed_book_menu,
+                "pbmore": menus.processed_book_more_menu,
+            }
+            self.answer_callback_query(query_id)
+            self.edit_message_reply_markup(chat_id, msg_id, builders[action](arg))
+            return
+
+        if ns == "nav" and action in ("recommend", "rss", "status", "wishlist"):
+            # Tái dùng đúng handler của lệnh tương ứng thay vì nhân bản logic.
+            self.answer_callback_query(query_id)
+            self.handle_message({
+                "chat": chat,
+                "from": query.get("from", {}),
+                "message_id": msg_id,
+                "message_thread_id": thread_id,
+                "text": f"/{action}",
+            })
+            return
+
+        if ns == "set":
+            note = ""
+            if action == "voice":
+                note = self._apply_voice_engine(voice=arg)
+            elif action == "engine" and arg in menus.ENGINE_LABELS:
+                note = self._apply_voice_engine(engine=arg)
+            elif action == "speed":
+                try:
+                    val = round(float(arg), 2)
+                except ValueError:
+                    val = 1.15
+                s_val = val if val in menus.SPEED_CHOICES else 1.15
+                self.settings["podcast_speed"] = s_val
+                self._save_settings()
+                note = f"⏩ Tốc độ {menus.speed_label(s_val)}"
+            elif action == "model" and arg in dict(menus.MODEL_CHOICES):
+                self.settings["model"] = arg
+                self._save_settings()
+                note = f"🧠 {dict(menus.MODEL_CHOICES)[arg]}"
+            elif action == "mode" and arg in menus.MODE_LABELS:
+                self.settings["default_mode"] = arg
+                self._save_settings()
+                note = f"📥 {menus.MODE_LABELS[arg]}"
+            else:
+                self.answer_callback_query(query_id, text="⚠️ Giá trị không hợp lệ.")
+                return
+            self.answer_callback_query(query_id, text=f"✅ {note}")
+            text, kb = self._render_screen("settings")
+            self.edit_message_text(chat_id, msg_id, text, reply_markup=kb)
+            return
+
+        if ns == "lib" and action == "get":
+            match = next(
+                (OUTPUT_DIR / f"{stem}.epub" for stem in self._library_stems() if menus.library_key(stem) == arg),
+                None,
+            )
+            if match and match.exists():
+                self.answer_callback_query(query_id, text="📚 Đang gửi sách...")
+                self.send_document(chat_id, match, caption=f"📚 <b>{html.escape(match.name)}</b>", thread_id=thread_id)
+            else:
+                self.answer_callback_query(query_id, text="Không tìm thấy sách (có thể đã bị xoá).", show_alert=True)
+            return
+
+        screen = "library" if (ns == "lib" and action == "page") else action
+        rendered = self._render_screen(screen, arg)
+        if rendered is None:
+            self.answer_callback_query(query_id, text="⚠️ Màn hình không tồn tại. Gõ /menu.")
+            return
+        self.answer_callback_query(query_id)
+        text, kb = rendered
+        self.edit_message_text(chat_id, msg_id, text, reply_markup=kb)
 
     # ── Bàn phím chọn nhiều chương ──
     # Trạng thái chọn nằm ở phía server trong pending_urls[token]["chapter_sel"],
@@ -560,25 +743,18 @@ class TelegramBookBot:
         pretty = _fmt_chapter_spec(spec)
         seg_label = f" (Chương {pretty})" if pretty else ""
 
-        keyboard = {
-            "inline_keyboard": [
-                [{"text": f"🎙️ Đọc Toàn Văn{seg_label}", "callback_data": f"art_trans_pod:{url_tok}"}],
-                [{"text": f"🎧 Podcast Đầy Đủ + Phản Biện{seg_label}", "callback_data": f"yt_pod_full:{url_tok}"}],
-                [{"text": f"🎙️ Audio tóm tắt{seg_label}", "callback_data": f"yt_pod_deep:{url_tok}"}],
-                [{"text": f"📝 Bản Dịch Chữ{seg_label}", "callback_data": f"art_trans:{url_tok}"}],
-                [{"text": "🔙 Chọn lại Chapter", "callback_data": f"yt_ch_list:{url_tok}"}],
-            ]
-        }
+        keyboard = menus.youtube_menu(url_tok, 0, seg_label)
+        keyboard["inline_keyboard"].append([menus.btn("‹ Chọn lại chương", f"yt_ch_list:{url_tok}")])
         if ch_title and ch_title != f"Chương {pretty}":
             display_ch = f"Chương {pretty}: {ch_title}"
         else:
             display_ch = f"Chương {pretty}" if pretty else "Toàn bộ video"
 
         text = (
-            f"📺 <b>TIẾP NHẬN VIDEO YOUTUBE</b>\n"
+            f"📺 <b>Video YouTube</b>\n"
             f"🔗 <code>{info['url']}</code>\n"
-            f"🎯 <b>Phân đoạn đã chọn:</b> <code>{display_ch}</code>\n\n"
-            f"🎧 <b>Chọn định dạng muốn tạo:</b>"
+            f"🎯 Phân đoạn: <code>{display_ch}</code>\n\n"
+            f"{menus.YOUTUBE_MENU_NOTE}"
         )
         return text, keyboard
 
@@ -741,6 +917,24 @@ class TelegramBookBot:
             return res
         except Exception as e:
             print(f"[Telegram] Lỗi editMessageText: {e}", file=sys.stderr)
+            return None
+
+    def edit_message_reply_markup(
+        self,
+        chat_id: int | str,
+        message_id: int,
+        reply_markup: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Chỉ thay bàn phím, giữ nguyên nội dung tin nhắn (dùng cho nút “Tuỳ chọn khác”)."""
+        payload = {"chat_id": chat_id, "message_id": message_id, "reply_markup": reply_markup}
+        try:
+            r = requests.post(f"{self.api_url}/editMessageReplyMarkup", json=payload, timeout=20)
+            res = r.json()
+            if not res.get("ok"):
+                print(f"[Telegram] editMessageReplyMarkup thất bại: {res}", file=sys.stderr)
+            return res
+        except Exception as e:
+            print(f"[Telegram] Lỗi editMessageReplyMarkup: {e}", file=sys.stderr)
             return None
 
     def answer_callback_query(
@@ -1007,6 +1201,19 @@ class TelegramBookBot:
             data["reply_to_message_id"] = reply_to_message_id
         if thread_id and str(thread_id).isdigit() and int(thread_id) > 0:
             data["message_thread_id"] = int(thread_id)
+        qa_line = ""
+        try:
+            qa = audio_qa(file_path)
+            qa_line = format_audio_qa(qa)
+            if qa_line:
+                print(f"[QA] {file_path.name}: {qa_line}")
+        except Exception as e:  # QA không được làm hỏng việc gửi file
+            print(f"[QA] Bỏ qua kiểm tra audio: {e}", file=sys.stderr)
+        if qa_line:
+            qa_html = html.escape(qa_line)
+            caption = f"{caption}\n{qa_html}" if caption else qa_html
+            if len(caption) > 1024:
+                caption = caption[:1023] + "…"
         if caption:
             data["caption"] = caption
         if title:
@@ -1208,34 +1415,9 @@ class TelegramBookBot:
         # NGUYÊN TẮC VÀNG: Nếu là tin forward, caption là của bài đăng gốc, KHÔNG PHẢI chỉ thị của người gửi!
         caption_lower = "" if is_forwarded else caption_raw.lower()
 
-        chosen_action: str | None = None
-        if caption_lower:
-            if is_text_doc:
-                if any(w in caption_lower for w in ["podcast sâu", "chuyên sâu", "deep", "deepdive", "podcast dài"]):
-                    chosen_action = "pod_deep"
-                elif any(w in caption_lower for w in ["podcast tinh gọn", "tinh gọn", "quick"]):
-                    chosen_action = "pod_quick"
-                elif any(w in caption_lower for w in ["audio", "nghe", "đọc", "voice", "toàn văn", "mp3"]):
-                    chosen_action = "pod_direct"
-                elif any(w in caption_lower for w in ["podcast"]):
-                    chosen_action = "pod_quick"
-                elif any(w in caption_lower for w in ["dịch", "dich", "translate"]):
-                    chosen_action = "translate"
-                elif any(w in caption_lower for w in ["tóm tắt", "tom tat", "shortform", "summary", "brief"]):
-                    chosen_action = "summarize"
-            else:
-                if any(w in caption_lower for w in ["podcast sâu", "chuyên sâu", "deep", "deepdive", "podcast dài"]):
-                    chosen_action = "pod_deep"
-                elif any(w in caption_lower for w in ["podcast", "audio", "nghe", "đọc", "vbee", "vieneu", "tinh gọn"]):
-                    chosen_action = "pod_quick"
-                elif any(w in caption_lower for w in ["dịch", "dich", "translate", "toàn văn", "full"]):
-                    chosen_action = "translate"
-                elif any(w in caption_lower for w in ["tóm tắt", "tom tat", "shortform", "summary", "brief"]):
-                    chosen_action = "summarize"
-                elif any(w in caption_lower for w in ["cả hai", "ca hai", "both", "all"]):
-                    chosen_action = "both"
-                elif any(w in caption_lower for w in ["thử", "thu", "preview", "sample"]):
-                    chosen_action = "preview"
+        chosen_action: str | None = menus.match_file_action(
+            caption_lower, is_text_doc=is_text_doc, is_processed=is_already_processed,
+        )
 
         # BẢO VỆ: Nếu file được FORWARD hoặc ĐÃ QUA XỬ LÝ (_short.epub, _shortform.epub, .vi.epub, _VN.epub),
         # TUYỆT ĐỐI KHÔNG tự động áp dụng default_mode! Luôn hiện menu để người dùng chọn.
@@ -1246,34 +1428,14 @@ class TelegramBookBot:
 
         # Nếu đã xác định được action rõ ràng:
         if chosen_action:
-            action_names = {
-                "podcast": "🎙️ Tạo Podcast Tinh Gọn",
-                "pod_quick": "🎙️ Tạo Podcast Tinh Gọn",
-                "pod_deep": "🎙️ Tạo Podcast Chuyên Sâu",
-                "pod_direct": "🎙️ Đọc Audio Toàn Văn (MP3 48kHz)",
-                "summarize": "📝 Tóm tắt Shortform",
-                "translate": "📖 Dịch toàn bộ sách",
-                "both": "🚀 Cả Dịch & Tóm tắt",
-                "preview": "👁️ Đọc thử 1 chương",
-            }
-            job_types = {
-                "podcast": "podcast_book_quick",
-                "pod_quick": "podcast_book_quick",
-                "pod_deep": "podcast_book_deep",
-                "pod_direct": "podcast_book_direct",
-                "summarize": "summarize_book",
-                "translate": "translate_book",
-                "both": "both",
-                "preview": "preview_book",
-            }
-            desc = action_names.get(chosen_action, chosen_action)
+            job_type, desc = menus.FILE_ACTIONS.get(chosen_action, (f"{chosen_action}_book", chosen_action))
             ack_msg = (
                 f"📥 <b>Đã nhận tài liệu:</b> <code>{file_name}</code> ({size_str})\n"
                 f"🎯 <b>Tác vụ tự động:</b> {desc}\n"
                 f"⏳ Đang tải file về máy và đưa vào hàng đợi xử lý..."
             )
             self._enqueue_job({
-                "type": job_types.get(chosen_action, f"{chosen_action}_book"),
+                "type": job_type,
                 "action": chosen_action,
                 "file_id": file_id,
                 "file_name": file_name,
@@ -1298,91 +1460,19 @@ class TelegramBookBot:
         }
         self._save_pending_files()
 
-        # Menu 1-chạm tùy chỉnh thông minh theo loại file
+        # Menu 1-chạm theo loại file (nhãn dùng chung: xem bot_menus.py)
+        origin_note = " <i>(chuyển tiếp)</i>" if is_forwarded else ""
+        header = f"📥 <b>Đã nhận:</b> <code>{file_name}</code> ({size_str}){origin_note}\n"
         if is_text_doc:
-            # Menu chuyên biệt cho file Markdown / Text
-            inline_keyboard = {
-                "inline_keyboard": [
-                    [
-                        {"text": "🎙️ Đọc Toàn Văn", "callback_data": f"pod_direct:{file_token}"},
-                    ],
-                    [
-                        {"text": "🎙️ Podcast Tinh Gọn", "callback_data": f"pod_quick:{file_token}"},
-                        {"text": "🎙️ Podcast Chuyên Sâu", "callback_data": f"pod_deep:{file_token}"},
-                    ],
-                ]
-            }
-            prompt_text = (
-                f"📄 <b>Đã nhận tài liệu:</b> <code>{file_name}</code> ({size_str})\n"
-                f"✨ <i>Định dạng Markdown / Text</i>\n\n"
-                f"🎯 <b>Chọn định dạng âm thanh bạn muốn tạo:</b>\n\n"
-                f"• 🎙️ <b>Đọc Toàn Văn:</b> Đọc trọn vẹn 100% từng câu chữ của tài liệu bằng giọng AI 48kHz (không tóm tắt hay cắt gọt).\n\n"
-                f"• 🎙️ <b>Podcast Tinh Gọn (8–12p):</b> AI cô đọng các ý chính cốt lõi thành bản audio ngắn gọn, dễ nghe.\n\n"
-                f"• 🎙️ <b>Podcast Chuyên Sâu (20–30p):</b> AI mổ xẻ chi tiết luận điểm, cơ chế và phản biện theo phong cách thảo luận chuyên sâu."
-            )
+            inline_keyboard = menus.text_doc_menu(file_token)
+            prompt_text = header + "🎧 Chọn kiểu audio: đọc nguyên văn, hoặc podcast do AI biên soạn."
         elif is_already_short or is_already_processed:
-            # Menu chuyên biệt cho file ĐÃ TÓM TẮT / ĐÃ DỊCH
-            inline_keyboard = {
-                "inline_keyboard": [
-                    [
-                        {"text": "🎙️ Podcast Tinh Gọn", "callback_data": f"pod_quick:{file_token}"},
-                        {"text": "🎙️ Podcast Chuyên Sâu", "callback_data": f"pod_deep:{file_token}"},
-                    ],
-                    [
-                        {"text": "📝 Tóm tắt nhanh 1 trang", "callback_data": f"quick:{file_token}"},
-                        {"text": "🧠 Hỏi đáp phản biện (/ask)", "callback_data": f"ask:{file_token}"},
-                    ],
-                    [
-                        {"text": "📖 Dịch sang tiếng Việt", "callback_data": f"trans:{file_token}"},
-                        {"text": "🔄 Tóm tắt lại từ đầu", "callback_data": f"sum:{file_token}"},
-                    ],
-                ]
-            }
-            origin_note = " <i>(Tin nhắn chuyển tiếp)</i>" if is_forwarded else ""
-            status_tag = "bản tóm tắt Shortform hoàn chỉnh" if is_already_short else "bản dịch tiếng Việt"
-            prompt_text = (
-                f"📥 <b>Đã nhận sách:</b> <code>{file_name}</code> ({size_str}){origin_note}\n"
-                f"✨ <i>Đây là {status_tag}.</i>\n\n"
-                f"🎯 <b>Chọn tác vụ bạn muốn thực hiện:</b>\n"
-                f"• 🎙️ <b>Podcast Tinh Gọn (8–12p):</b> Nắm bắt nhanh luận đề và 2–3 bài học cốt lõi.\n"
-                f"• 🎙️ <b>Podcast Chuyên Sâu (20–30p):</b> Phân tích chi tiết cơ chế, phản biện đa chiều và ma trận hành động.\n"
-                f"• 📝 <b>Tóm tắt nhanh:</b> Đọc bản tóm tắt điều hành 1 trang ngay trong chat.\n"
-                f"• 🧠 <b>Hỏi đáp:</b> Đặt câu hỏi phản biện với nội dung cuốn sách."
-            )
+            inline_keyboard = menus.processed_book_menu(file_token)
+            status_tag = "bản tóm tắt Shortform" if is_already_short else "bản dịch tiếng Việt"
+            prompt_text = header + f"✨ Đây là {status_tag}. Chọn tác vụ:"
         else:
-            # Menu cho file sách GỐC tiếng Anh (.epub / .pdf)
-            inline_keyboard = {
-                "inline_keyboard": [
-                    [
-                        {"text": "📝 Tóm tắt Shortform", "callback_data": f"sum:{file_token}"},
-                        {"text": "📖 Dịch toàn bộ", "callback_data": f"trans:{file_token}"},
-                    ],
-                    [
-                        {"text": "🎙️ Podcast Tinh Gọn", "callback_data": f"pod_quick:{file_token}"},
-                        {"text": "🎙️ Podcast Chuyên Sâu", "callback_data": f"pod_deep:{file_token}"},
-                    ],
-                    [
-                        {"text": "📝🎙️ Tóm tắt + Pod Gọn", "callback_data": f"sum_pod:{file_token}"},
-                        {"text": "📝🎙️ Tóm tắt + Pod Sâu", "callback_data": f"sum_deep_pod:{file_token}"},
-                    ],
-                    [
-                        {"text": "🚀 Cả Dịch & Tóm tắt", "callback_data": f"both:{file_token}"},
-                        {"text": "👁️ Đọc thử 1 chương", "callback_data": f"prev:{file_token}"},
-                    ],
-                ]
-            }
-            origin_note = " <i>(Tin nhắn chuyển tiếp)</i>" if is_forwarded else ""
-            prompt_text = (
-                f"📥 <b>Đã nhận sách:</b> <code>{file_name}</code> ({size_str}){origin_note}\n"
-                f"👤 <b>Người gửi:</b> {sender_name}\n\n"
-                f"🎯 <b>Vui lòng chọn tác vụ xử lý bạn muốn:</b>\n"
-                f"• 📝 <b>Tóm tắt Shortform:</b> Trích xuất luận đề, 3 trụ cột & Shortform Notes (EPUB).\n"
-                f"• 📖 <b>Dịch toàn bộ sách:</b> Dịch toàn văn giữ nguyên hình ảnh, thuật ngữ glossary.\n"
-                f"• 🎙️ <b>Podcast Tinh Gọn (8–12p):</b> Audio cô đọng ý tưởng lớn, phù hợp nghe nhanh.\n"
-                f"• 🎙️ <b>Podcast Chuyên Sâu (20–30p):</b> Masterclass mổ xẻ toàn diện cơ chế & phản biện.\n"
-                f"• 📝🎙️ <b>Tóm tắt + Podcast:</b> Vừa tạo sách EPUB tóm tắt vừa tạo Audio Podcast.\n"
-                f"• 👁️ <b>Đọc thử 1 chương:</b> Dịch mẫu chương đầu để kiểm tra văn phong."
-            )
+            inline_keyboard = menus.book_menu(file_token)
+            prompt_text = header + f"👤 {sender_name}\n\n" + menus.BOOK_PODCAST_NOTE
 
         self.send_message(
             chat_id,
@@ -1565,7 +1655,7 @@ class TelegramBookBot:
         parsed_url = urllib.parse.urlparse(url)
         domain = parsed_url.netloc.replace("www.", "")
 
-        # Menu riêng cho YouTube vs Bài viết thường
+        # Menu riêng cho YouTube vs Bài viết thường (nhãn dùng chung: bot_menus.py)
         if is_yt:
             chapters = []
             try:
@@ -1573,75 +1663,22 @@ class TelegramBookBot:
             except Exception:
                 pass
 
-            buttons = [
-                [
-                    {"text": f"🎙️ Đọc Toàn Văn{seg_desc}", "callback_data": f"art_trans_pod:{url_token}"},
-                ],
-                [
-                    {"text": f"🎧 Podcast Đầy Đủ + Phản Biện{seg_desc}", "callback_data": f"yt_pod_full:{url_token}"},
-                ],
-                [
-                    {"text": f"🎙️ Audio tóm tắt{seg_desc}", "callback_data": f"yt_pod_deep:{url_token}"},
-                ],
-                [
-                    {"text": f"📝 Bản Dịch Chữ{seg_desc}", "callback_data": f"art_trans:{url_token}"},
-                ],
-            ]
-            if chapters and not (yt_chapter or yt_start):
-                buttons.append([
-                    {"text": f"📑 Chọn Chapter ({len(chapters)} chương)", "callback_data": f"yt_ch_list:{url_token}"}
-                ])
-            elif chapters:
-                buttons.append([
-                    {"text": f"📑 Đổi Chapter khác ({len(chapters)} chương)", "callback_data": f"yt_ch_list:{url_token}"}
-                ])
-
-            inline_keyboard = {"inline_keyboard": buttons}
-            prompt_text = (
-                f"📺 <b>TIẾP NHẬN VIDEO YOUTUBE</b>\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"🔗 <b>Đường dẫn:</b> <code>{url}</code>\n"
-                f"📡 <b>Nguồn:</b> <code>{domain}</code>\n"
-            )
+            inline_keyboard = menus.youtube_menu(url_token, len(chapters), seg_desc)
+            prompt_text = f"📺 <b>Video YouTube</b> · <code>{domain}</code>\n🔗 <code>{url}</code>\n"
             if seg_desc:
-                prompt_text += f"⏱️ <b>Phân đoạn:</b> <code>{seg_desc.strip(' ()')}</code>\n"
+                prompt_text += f"⏱️ Phân đoạn: <code>{seg_desc.strip(' ()')}</code>\n"
             elif chapters:
-                prompt_text += f"📑 <b>Video có {len(chapters)} Chapters</b> (Có thể bấm chọn chương bên dưới)\n"
-
-            prompt_text += (
-                f"\n🎧 <b>Chọn định dạng bạn muốn tạo:</b>\n\n"
-                f"• 🎙️ <b>Đọc Toàn Văn:</b> Dịch và đọc trọn vẹn 100% phụ đề bằng giọng AI 48kHz.\n\n"
-                f"• 🎧 <b>Podcast Đầy Đủ + Phản Biện:</b> Đọc <b>trọn vẹn</b> nội dung gốc (tự đổi giọng nam/nữ theo từng người nói), cuối mỗi tập có thêm chương bình luận phản biện &amp; mở rộng. Video dài sẽ tự cắt thành nhiều tập.\n\n"
-                f"• 🎙️ <b>Audio tóm tắt:</b> AI chắt lọc luận điểm cốt lõi và đúc kết thành buổi đàm thoại podcast lôi cuốn.\n\n"
-                f"• 📝 <b>Bản Dịch Chữ:</b> Chỉ dịch phụ đề sang tiếng Việt (văn bản)."
-            )
+                prompt_text += f"📑 Video có {len(chapters)} chương — có thể chọn chương bên dưới.\n"
+            prompt_text += f"\n{menus.YOUTUBE_MENU_NOTE}"
             if not seg_desc:
                 prompt_text += (
-                    f"\n\n💡 <i>Mẹo: Gửi link kèm mốc (VD: <code>{url} 45:48-53:04</code> hoặc <code>ch8</code>) để cắt nhanh!</i>"
+                    f"\n💡 <i>Cắt nhanh: gửi link kèm mốc, ví dụ <code>45:48-53:04</code> hoặc <code>ch8</code>.</i>"
                 )
         else:
-            inline_keyboard = {
-                "inline_keyboard": [
-                    [
-                        {"text": "🎙️ Đọc Toàn Văn", "callback_data": f"art_trans_pod:{url_token}"},
-                    ],
-                    [
-                        {"text": "🎙️ Podcast Tinh Gọn", "callback_data": f"art_sum_pod:{url_token}"},
-                    ],
-                    [
-                        {"text": "📝 Bản Dịch Chữ", "callback_data": f"art_trans:{url_token}"},
-                    ],
-                ]
-            }
+            inline_keyboard = menus.article_menu(url_token)
             prompt_text = (
-                f"🌐 <b>TIẾP NHẬN BÀI VIẾT TỪ LIÊN KẾT</b>\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"🔗 <b>Đường dẫn:</b> <code>{url}</code>\n"
-                f"📡 <b>Nguồn:</b> <code>{domain}</code>\n\n"
-                f"🎧 <b>Chọn định dạng bạn muốn tạo:</b>\n\n"
-                f"• 🎙️ <b>Đọc Toàn Văn:</b> Dịch và đọc trọn vẹn 100% bài viết bằng giọng AI 48kHz.\n\n"
-                f"• 🎙️ <b>Podcast Tinh Gọn:</b> AI cô đọng các ý chính quan trọng nhất thành bản audio ngắn gọn dễ nghe.\n\n"
-                f"• 📝 <b>Bản Dịch Chữ:</b> Chỉ dịch bài viết sang tiếng Việt (văn bản)."
+                f"🌐 <b>Bài viết</b> · <code>{domain}</code>\n🔗 <code>{url}</code>\n\n"
+                "Chọn: 🎧 nghe toàn văn, 🎧 podcast tóm tắt, hoặc 📖 chỉ bản dịch chữ."
             )
 
         self.send_message(
@@ -1813,6 +1850,16 @@ class TelegramBookBot:
             self.edit_message_text(chat_id, msg_id, self._cast_summary_text(cast),
                                    reply_markup=self._cast_keyboard(token, cast))
             return
+
+        # Menu mới (nav:/set:/lib:) — xem ebook_translator/bot_menus.py
+        if data.startswith(("nav:", "set:", "lib:")):
+            self._handle_menu_callback(query, data)
+            return
+
+        # Nút cũ không có ":" nên từng rơi ra ngoài bộ định tuyến bên dưới → spinner
+        # quay mãi. Chuẩn hoá về dạng "action:" để chúng được xử lý.
+        if data in ("refresh_rss_feed", "cmd_engine"):
+            data = f"{data}:"
 
         # ── Trường hợp chọn tác vụ cho file đang chờ hoặc link bài viết ──
         if ":" in data:
@@ -2018,6 +2065,12 @@ class TelegramBookBot:
                 "pod_direct": ("podcast_book_direct", "🎙️ Đọc Audio Toàn Văn"),
                 "sum_pod": ("sum_and_pod_quick", "📝🎙️ Tóm tắt + Pod Gọn"),
                 "sum_deep_pod": ("sum_and_pod_deep", "📝🎙️ Tóm tắt + Pod Sâu"),
+                # Action sinh từ caption / reply keyword. Nút "🔄 Thử lại" dùng lại
+                # job["action"], nên các tên này phải định tuyến được ở đây.
+                "summarize": ("summarize_book", "📝 Tóm tắt Shortform"),
+                "translate": ("translate_book", "📖 Dịch toàn bộ sách"),
+                "preview": ("preview_book", "👁️ Đọc thử 1 chương"),
+                "podcast": ("podcast_book_quick", "🎙️ Podcast Tinh Gọn"),
             }
 
             if action_code in action_map:
@@ -2158,75 +2211,27 @@ class TelegramBookBot:
                 return
 
 
-            # ── Trường hợp chọn Engine: setengine:<engine> ──
+            # ── Nút cũ: setengine:<engine> (tin nhắn gửi trước khi có /settings) ──
             elif action_code == "setengine":
-                new_engine = token.lower().strip()
-                self.settings["engine"] = new_engine
-                if new_engine == "zerotts":
-                    if self.settings.get("voice") not in ZEROTTS_POPULAR_VOICES:
-                        self.settings["voice"] = "maichi"
-                    eng_label = "⚡ ZeroTTS (48kHz Real-Time CPU)"
-                elif new_engine == "vieneu":
-                    if self.settings.get("voice") not in VIENEU_POPULAR_VOICES:
-                        self.settings["voice"] = "Minh Quân"
-                    eng_label = "🦜 VieNeu-TTS v3 Turbo (48kHz)"
-                else:
-                    self.settings["voice"] = "hn_female_maiphuong_vdts_48k-fhg"
-                    eng_label = "☁️ Vbee AIVoice (Cloud)"
-                self._save_settings()
-                curr_voice = self.settings.get("voice")
-                r_name = get_reader_name(curr_voice, engine=new_engine)
-                self.answer_callback_query(query_id, text=f"✅ Đã chọn engine: {eng_label}")
-                self.edit_message_text(
-                    chat_id,
-                    msg_id,
-                    f"⚙️ <b>Đã chuyển TTS Engine sang:</b> <b>{eng_label}</b>\n"
-                    f"🗣️ <b>Host mặc định:</b> {r_name} (<code>{curr_voice}</code>)\n\n"
-                    f"💡 <i>Gõ <code>/voice</code> để đổi giọng đọc hoặc <code>/speed</code> để chỉnh tốc độ!</i>",
-                    reply_markup={"inline_keyboard": []},
-                )
+                note = self._apply_voice_engine(engine=token)
+                self.answer_callback_query(query_id, text=f"✅ {note}")
+                text, kb = self._render_screen("settings")
+                self.edit_message_text(chat_id, msg_id, text, reply_markup=kb)
                 return
 
-            # ── Trường hợp mở menu chọn engine: cmd_engine ──
+            # ── Nút cũ: cmd_engine → màn hình chọn engine ──
             elif action_code == "cmd_engine":
-                curr_engine = self.settings.get("engine", "zerotts")
-                keyboard = {
-                    "inline_keyboard": [
-                        [{"text": f"{'✅ ' if curr_engine == 'zerotts' else ''}⚡ ZeroTTS (48kHz CPU, WER 1%)", "callback_data": "setengine:zerotts"}],
-                        [{"text": f"{'✅ ' if curr_engine == 'vieneu' else ''}🦜 VieNeu-TTS (48kHz On-device)", "callback_data": "setengine:vieneu"}],
-                        [{"text": f"{'✅ ' if curr_engine == 'vbee' else ''}☁️ Vbee AIVoice (Cloud API)", "callback_data": "setengine:vbee"}],
-                    ]
-                }
                 self.answer_callback_query(query_id)
-                self.edit_message_text(
-                    chat_id,
-                    msg_id,
-                    "⚙️ <b>CHỌN CÔNG NGHỆ GIỌNG ĐỌC AI (TTS ENGINE)</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\nBấm chọn engine bạn muốn dùng làm mặc định:",
-                    reply_markup=keyboard,
-                )
+                text, kb = self._render_screen("engine")
+                self.edit_message_text(chat_id, msg_id, text, reply_markup=kb)
                 return
 
-            # ── Trường hợp chọn giọng đọc Podcast: setvoice:<voice> ──
+            # ── Nút cũ: setvoice:<voice> ──
             elif action_code == "setvoice":
-                new_voice = token
-                self.settings["voice"] = new_voice
-                if new_voice in ZEROTTS_POPULAR_VOICES:
-                    self.settings["engine"] = "zerotts"
-                elif new_voice in VIENEU_POPULAR_VOICES:
-                    self.settings["engine"] = "vieneu"
-                self._save_settings()
-                curr_eng = self.settings.get("engine", "zerotts")
-                r_name = get_reader_name(new_voice, engine=curr_eng)
-                eng_name = "ZeroTTS 48kHz" if curr_eng == "zerotts" else ("VieNeu 48kHz" if curr_eng == "vieneu" else "Vbee Cloud")
-                self.answer_callback_query(query_id, text=f"✅ Đã chọn giọng: {r_name} ({eng_name})")
-                self.edit_message_text(
-                    chat_id,
-                    msg_id,
-                    f"🗣️ <b>Đã chuyển Host Podcast sang:</b> <b>{r_name}</b> (<code>{new_voice}</code>)\n"
-                    f"⚙️ <b>Công nghệ:</b> <code>{eng_name}</code>\n\n"
-                    f"💡 <i>Từ bây giờ, các tập Audio Podcast sẽ do Host {r_name} thể hiện!</i>",
-                    reply_markup={"inline_keyboard": []},
-                )
+                note = self._apply_voice_engine(voice=token)
+                self.answer_callback_query(query_id, text=f"✅ {note}")
+                text, kb = self._render_screen("settings")
+                self.edit_message_text(chat_id, msg_id, text, reply_markup=kb)
                 return
 
             # ── Trường hợp chọn tốc độ đọc Podcast: setspeed:<speed> ──
@@ -2250,7 +2255,7 @@ class TelegramBookBot:
                 return
 
             # ── Trường hợp làm mới Private RSS: refresh_rss_feed ──
-            elif action_code in ("refresh_rss_feed", "refresh_feed") or data == "refresh_rss_feed":
+            elif action_code in ("refresh_rss_feed", "refresh_feed"):
                 try:
                     from ebook_translator.core.podcast_rss import update_podcast_feed, scan_podcast_episodes
                     update_podcast_feed()
@@ -2296,26 +2301,20 @@ class TelegramBookBot:
 
             # ── Trường hợp hỏi đáp sách: ask:<token> ──
             elif action_code == "ask":
-                self.answer_callback_query(query_id, text="🧠 Gõ /ask <câu hỏi>")
+                # Mở ô nhập (ForceReply) thay vì bắt người dùng tự gõ /ask. Tên file
+                # nằm ngay trong tin nhắn nhắc nên luồng này không cần lưu trạng thái.
+                info = self.pending_files.get(token) or {}
+                reply_doc = (message.get("reply_to_message") or {}).get("document") or {}
+                fname = info.get("file_name") or clean_book_filename(reply_doc.get("file_name", ""))
+                if not fname:
+                    self.answer_callback_query(query_id, text="Không xác định được cuốn sách. Hãy gửi lại file.", show_alert=True)
+                    return
+                self.answer_callback_query(query_id)
                 self.send_message(
                     chat_id,
-                    "💡 <b>Hỏi đáp phản biện với sách:</b>\n"
-                    "Reply vào file sách và gõ <code>/ask &lt;câu hỏi của bạn&gt;</code> để được đúc kết câu trả lời chuyên sâu!",
+                    html.escape(menus.ask_prompt_text(fname)),
                     thread_id=thread_id,
-                )
-                return
-
-            # ── Trường hợp chọn model: setmodel:<model> ──
-            elif action_code == "setmodel":
-                new_model = token
-                self.settings["model"] = new_model
-                self._save_settings()
-                self.answer_callback_query(query_id, text=f"Đã đổi sang: {new_model}")
-                self.edit_message_text(
-                    chat_id,
-                    msg_id,
-                    f"🧠 <b>Đã chuyển đổi Model LLM sang:</b> <code>{new_model}</code>",
-                    reply_markup={"inline_keyboard": []},
+                    reply_markup={"force_reply": True, "input_field_placeholder": "Câu hỏi về cuốn sách…"},
                 )
                 return
 
@@ -2421,6 +2420,10 @@ class TelegramBookBot:
                     self.edit_message_text(chat_id, msg_id, msg_text, reply_markup=new_kb)
                     return
 
+        # Không nhánh nào xử lý nút này: vẫn phải trả lời để Telegram tắt spinner.
+        print(f"[Telegram] Callback không được xử lý: {data!r}", file=sys.stderr)
+        self.answer_callback_query(query_id, text="⚠️ Nút này không còn hiệu lực. Gõ /menu để bắt đầu lại.")
+
     # ── 5. Xử lý các lệnh Text (/menu, /start, /help, /library,...) ──
     def handle_message(self, message: dict[str, Any]) -> None:
         chat = message.get("chat", {})
@@ -2471,6 +2474,17 @@ class TelegramBookBot:
         if not text:
             return
 
+        # ── Trả lời tin nhắn "💬 Câu hỏi về sách: <file>" → chạy /ask cho file đó ──
+        reply_text = ((message.get("reply_to_message") or {}).get("text") or "")
+        ask_file = menus.parse_ask_prompt(reply_text)
+        if ask_file and not text.startswith("/"):
+            message = {
+                **message,
+                "text": f"/ask {text}",
+                "reply_to_message": {"document": {"file_name": ask_file}},
+            }
+            text = message["text"]
+
         # ── Xử lý khi tin nhắn chứa link bài viết (URL) ──
         urls = re.findall(r"https?://[^\s<>\"']+", text)
         if urls:
@@ -2489,47 +2503,16 @@ class TelegramBookBot:
                     self.send_message(chat_id, "🔒 Bạn chưa có quyền dùng bot.", thread_id=thread_id)
                     return
 
-                txt_lower = text.lower()
-                chosen = None
-                if any(w in txt_lower for w in ["toàn văn", "đọc toàn văn", "doc toan van", "đọc hết", "doc het"]):
-                    chosen = "pod_direct"
-                elif any(w in txt_lower for w in ["podcast sâu", "chuyên sâu", "deep", "deepdive", "podcast dài"]):
-                    chosen = "pod_deep"
-                elif any(w in txt_lower for w in ["podcast", "audio", "nghe", "đọc", "vbee", "vieneu", "tinh gọn"]):
-                    chosen = "pod_direct" if doc.get("file_name", "").lower().endswith((".md", ".markdown", ".txt")) else "pod_quick"
-                elif any(w in txt_lower for w in ["tóm tắt", "tom tat", "shortform", "summary", "brief", "1"]):
-                    chosen = "summarize"
-                elif any(w in txt_lower for w in ["dịch", "dich", "translate", "2"]):
-                    chosen = "translate"
-                elif any(w in txt_lower for w in ["cả hai", "ca hai", "both", "3"]):
-                    chosen = "both"
-                elif any(w in txt_lower for w in ["thử", "thu", "preview", "4"]):
-                    chosen = "preview"
+                is_text, is_processed = menus.classify_file(doc.get("file_name", ""))
+                chosen = menus.match_file_action(
+                    text, is_text_doc=is_text, is_processed=is_processed, allow_digits=True,
+                )
 
                 if chosen:
                     file_name = clean_book_filename(doc["file_name"])
-                    action_descs = {
-                        "pod_direct": "🎙️ Đọc Audio Toàn Văn (MP3 48kHz)",
-                        "pod_quick": "🎙️ Tạo Podcast Tinh Gọn",
-                        "pod_deep": "🎙️ Tạo Podcast Chuyên Sâu",
-                        "podcast": "🎙️ Tạo Podcast Tinh Gọn",
-                        "summarize": "📝 Tóm tắt Shortform",
-                        "translate": "📖 Dịch toàn bộ sách",
-                        "both": "🚀 Cả Dịch & Tóm tắt",
-                        "preview": "👁️ Đọc thử 1 chương",
-                    }
-                    job_types = {
-                        "pod_direct": "podcast_book_direct",
-                        "pod_quick": "podcast_book_quick",
-                        "pod_deep": "podcast_book_deep",
-                        "podcast": "podcast_book_quick",
-                        "summarize": "summarize_book",
-                        "translate": "translate_book",
-                        "both": "both",
-                        "preview": "preview_book",
-                    }
+                    job_type, desc = menus.FILE_ACTIONS[chosen]
                     self._enqueue_job({
-                        "type": job_types.get(chosen, f"{chosen}_book"),
+                        "type": job_type,
                         "action": chosen,
                         "file_id": doc["file_id"],
                         "file_name": file_name,
@@ -2540,7 +2523,7 @@ class TelegramBookBot:
                     })
                     self.send_message(
                         chat_id,
-                        f"🎯 Đã nhận yêu cầu <b>{action_descs[chosen]}</b> cho sách: <code>{file_name}</code>!\n⏳ Đang đưa vào hàng đợi...",
+                        f"🎯 Đã nhận yêu cầu <b>{desc}</b> cho sách: <code>{file_name}</code>!\n⏳ Đang đưa vào hàng đợi...",
                         reply_to_message_id=msg_id,
                         thread_id=thread_id,
                     )
@@ -2556,72 +2539,39 @@ class TelegramBookBot:
                 return
 
         if not text.startswith("/"):
+            if chat.get("type") == "private" and self.is_authorized(from_user, chat):
+                self.send_message(chat_id, UNKNOWN_INPUT_HINT, reply_to_message_id=msg_id, thread_id=thread_id)
             return
 
         parts = text.split(maxsplit=1)
         cmd = parts[0].split("@")[0].lower()
         arg = parts[1].strip() if len(parts) > 1 else ""
 
-        # ── /start, /menu, /help ──
-        if cmd in ("/start", "/menu", "/help"):
-            active_model = self.settings.get("model", "gemini-3.7-flash")
-            active_mode = self.settings.get("default_mode", "ask")
-            curr_engine = self.settings.get("engine", "zerotts")
-            voice_code = self.settings.get("voice")
-            reader_name = get_reader_name(voice_code, engine=curr_engine)
-            podcast_speed = self.settings.get("podcast_speed", 1.15)
-            mode_name = {
-                "ask": "Hỏi qua nút bấm (Interactive)",
-                "summarize": "Tự động Tóm tắt Shortform",
-                "translate": "Tự động Dịch toàn văn",
-                "both": "Tự động Cả hai",
-            }.get(active_mode, active_mode)
-            admin_job_help = ""
-            if self.is_authorized(from_user, chat):
-                admin_job_help = (
-                    "\n🔐 <b>Admin queue:</b> <code>/jobs</code>, <code>/job &lt;id&gt;</code>, "
-                    "<code>/retry &lt;id&gt;</code>, <code>/cancel &lt;id&gt;</code>"
-                )
+        # /dich từng được đăng ký cho cả /article lẫn /translate, nên nhánh
+        # /translate không bao giờ chạy. Có link → dịch bài viết, không → dịch sách.
+        if cmd == "/dich":
+            cmd = "/article" if re.search(r"https?://", arg) else "/translate"
 
-            menu_text = (
-                "📚 <b>TRỢ LÝ DỊCH THUẬT, TÓM TẮT & PODCAST SÁCH AI</b>\n"
-                "━━━━━━━━━━━━━━━━━━━━\n\n"
-                "Chào bạn! Bot chuyên biệt 100% cho việc tiếp nhận, dịch thuật, tóm tắt chuyên sâu và tạo Audio Podcast bằng giọng đọc AI VieNeu v3 Turbo (48kHz).\n\n"
-                "🌐 <b>1. DỊCH BÀI VIẾT & TẠO AUDIO TỪ LINK:</b>\n"
-                "• Chỉ cần <b>dán link bài báo / blog</b> bất kỳ vào chat (Substack, Medium, TechCrunch, Paul Graham...).\n"
-                "• Bot sẽ cung cấp menu 1-chạm để: <b>🎙️ Dịch toàn văn & Tạo Audio MP3 (48kHz)</b>, <b>📖 Dịch bài viết</b>, hoặc <b>⚡🎙️ Tóm tắt & Podcast</b>!\n"
-                "• Hoặc gõ lệnh: <code>/article &lt;link bài viết&gt;</code>\n\n"
-                "📖 <b>2. CÁCH GỬI SÁCH ĐỂ XỬ LÝ:</b>\n"
-                "• Gửi hoặc forward file <code>.epub</code> / <code>.pdf</code> vào chat này.\n"
-                "• Bot sẽ hiển thị <b>menu nút bấm 1-chạm</b> để bạn chọn ngay:\n"
-                "  ⚡ <b>Tóm tắt Shortform:</b> Luận đề cốt lõi, 3 trụ cột, Shortform Notes & Heuristics.\n"
-                "  ⚡🎙️ <b>Podcast Tinh Gọn (8–12p):</b> Kịch bản cô đọng 2-3 ý tưởng lớn, nghe nhanh tiện lợi.\n"
-                "  🧠🎙️ <b>Podcast Chuyên Sâu (20–30p):</b> Masterclass bẻ khóa cơ chế, phản biện đa chiều.\n"
-                "  📖 <b>Dịch toàn bộ sách:</b> Dịch trung thực toàn văn kèm thuật ngữ glossary chuẩn.\n"
-                "  🚀 <b>Cả Dịch & Tóm tắt:</b> Xuất bản cả 2 file EPUB hoàn chỉnh.\n"
-                "  👁️ <b>Đọc thử 1 chương:</b> Dịch mẫu chương đầu để kiểm tra chất lượng văn phong.\n\n"
-                "🛠️ <b>3. CÁC LỆNH TÍNH NĂNG NỔI BẬT:</b>\n"
-                "• <code>/article &lt;link&gt;</code> — 🌐 Dịch bài viết từ link web & tạo audio đọc toàn văn.\n"
-                "• <code>/podcast &lt;tên sách&gt;</code> — ⚡🎙️ Tạo <b>Podcast Tinh Gọn</b> (8–12p).\n"
-                "• <code>/podcast_deep &lt;tên sách&gt;</code> — 🧠🎙️ Tạo <b>Podcast Chuyên Sâu</b> (20–30p).\n"
-                "• <code>/voice</code> — 🗣️ Chọn giọng đọc AI cho Podcast (Minh Quân, Thái Sơn, Anh Khôi, Quỳnh Anh...).\n"
-                "• <code>/speed</code> — ⚡ Cài đặt tốc độ đọc Podcast (1.1x, 1.15x, 1.2x).\n"
-                "• <code>/rss</code> — 🚗 Link Private RSS & Hướng dẫn nghe trên Apple CarPlay.\n"
-                "• <code>/recommend</code> — 🌟 Radar sách mới & High-rating tuần này (Amazon, Goodreads).\n"
-                "• <code>/wishlist</code> — 📌 Danh sách sách muốn đọc đã lưu lại.\n"
-                "• <code>/library</code> — Mở Thư viện sách đã xử lý (xem & tải lại ngay).\n"
-                "• <code>/quick &lt;tên sách&gt;</code> — Đọc ngay bản tóm tắt 1 trang trong tin nhắn.\n"
-                "• <code>/glossary &lt;tên sách&gt;</code> — Tra cứu bảng thuật ngữ song ngữ Anh - Việt.\n"
-                "• <code>/ask &lt;câu hỏi&gt;</code> — Reply file sách và hỏi đáp phản biện với nội dung.\n"
-                "• <code>/mode</code> — Cài đặt chế độ xử lý mặc định khi nhận file.\n"
-                "• <code>/model</code> — Chọn mô hình AI (Gemini / DeepSeek).\n"
-                "• <code>/status</code> — Kiểm tra hàng đợi và trạng thái máy Mac."
-                f"{admin_job_help}\n\n"
-                "━━━━━━━━━━━━━━━━━━━━\n"
-                f"⚙️ Chế độ: <b>{mode_name}</b> | Host: <b>{reader_name}</b> (⚡ {podcast_speed}x) | Model: <code>{active_model}</code>\n"
-                f"📢 Nhóm đồng bộ: <code>{self.default_chat_id}</code> (topic {self.default_topic_id})"
-            )
-            self.send_message(chat_id, menu_text, reply_to_message_id=msg_id, thread_id=thread_id)
+        # Một cổng quyền chung: trước đây /ask, /quick, /library, /glossary,
+        # /recommend... không kiểm tra quyền (riêng /ask còn tốn tiền LLM).
+        if cmd not in PUBLIC_COMMANDS and not self.is_authorized(from_user, chat):
+            self.send_message(chat_id, "🔒 Bạn chưa có quyền dùng bot.", thread_id=thread_id)
+            return
+
+        # ── /start, /menu, /help: card ngắn + nút ──
+        if cmd in ("/start", "/menu", "/help"):
+            if not self.is_authorized(from_user, chat):
+                text, _ = menus.main_menu("🔒 Bạn chưa có quyền dùng bot này.")
+                self.send_message(chat_id, text, reply_to_message_id=msg_id, thread_id=thread_id)
+                return
+            text, kb = self._render_screen("main")
+            self.send_message(chat_id, text, reply_to_message_id=msg_id, thread_id=thread_id, reply_markup=kb)
+            return
+
+        # ── /settings: hub cài đặt, sửa tại chỗ ──
+        elif cmd in ("/settings", "/setting", "/caidat"):
+            text, kb = self._render_screen("settings")
+            self.send_message(chat_id, text, reply_to_message_id=msg_id, thread_id=thread_id, reply_markup=kb)
             return
 
         # ── /rss, /feed, /podcast_feed, /carplay ──
@@ -2808,7 +2758,7 @@ class TelegramBookBot:
             return
 
         # ── /article, /url, /dich ──
-        elif cmd in ("/article", "/url", "/dich"):
+        elif cmd in ("/article", "/url"):
             if not arg:
                 reply_url = self.extract_url_from_message(reply_msg) if reply_msg else None
                 if reply_url:
@@ -2977,7 +2927,7 @@ class TelegramBookBot:
                 f"• Hàng đợi đang chờ: <b>{q_size}</b> tác vụ\n"
                 f"• Mô hình LLM đang dùng: <code>{active_model}</code>\n"
                 f"• Chế độ nhận sách: <b>{active_mode}</b>\n"
-                f"• Host Podcast: <b>{reader_name}</b> (VieNeu AI 48kHz, <b>{podcast_speed}x</b>)\n"
+                f"• Host Podcast: <b>{reader_name}</b> ({menus.ENGINE_LABELS.get(self.settings.get('engine', 'zerotts'), '?')}, <b>{podcast_speed}x</b>)\n"
                 f"• Radar Sách Tuần: <b>{rec_status_str}</b>\n"
                 f"• Thư mục output: <code>{OUTPUT_DIR}</code>\n"
                 f"• Nhóm đồng bộ: <code>{self.default_chat_id}</code> (topic {self.default_topic_id})\n\n"
@@ -2992,45 +2942,18 @@ class TelegramBookBot:
 
         # ── /mode ──
         elif cmd == "/mode":
-            if not self.is_authorized(from_user, chat):
-                self.send_message(chat_id, "🔒 Bạn chưa có quyền dùng bot.", thread_id=thread_id)
-                return
-
-            if arg.lower() in ("ask", "summarize", "translate", "both"):
+            if arg.lower() in menus.MODE_LABELS:
                 self.settings["default_mode"] = arg.lower()
                 self._save_settings()
                 self.send_message(
                     chat_id,
-                    f"✅ Đã đổi chế độ xử lý mặc định sang: <b>{arg.lower()}</b>",
+                    f"✅ Khi nhận file: <b>{menus.MODE_LABELS[arg.lower()]}</b>",
                     reply_to_message_id=msg_id,
                     thread_id=thread_id,
                 )
                 return
-
-            keyboard = {
-                "inline_keyboard": [
-                    [
-                        {"text": "❓ Hỏi qua nút bấm (Mặc định)", "callback_data": "setmode:ask"},
-                    ],
-                    [
-                        {"text": "⚡ Luôn Tóm tắt Shortform", "callback_data": "setmode:summarize"},
-                        {"text": "📖 Luôn Dịch toàn bộ", "callback_data": "setmode:translate"},
-                    ],
-                    [
-                        {"text": "🚀 Luôn làm Cả hai", "callback_data": "setmode:both"},
-                    ],
-                ]
-            }
-            curr = self.settings.get("default_mode", "ask")
-            self.send_message(
-                chat_id,
-                f"⚙️ <b>Cấu hình Chế độ Xử lý Khi Nhận Sách</b>\n"
-                f"Chế độ hiện tại: <b>{curr}</b>\n\n"
-                f"Chọn chế độ bạn muốn áp dụng tự động:",
-                reply_to_message_id=msg_id,
-                thread_id=thread_id,
-                reply_markup=keyboard,
-            )
+            text, kb = self._render_screen("mode")
+            self.send_message(chat_id, text, reply_to_message_id=msg_id, thread_id=thread_id, reply_markup=kb)
             return
 
         elif cmd in ("/sponsorblock", "/ads"):
@@ -3058,100 +2981,32 @@ class TelegramBookBot:
             return
 
         elif cmd == "/model":
-            if not self.is_authorized(from_user, chat):
-                self.send_message(chat_id, "🔒 Bạn chưa có quyền dùng bot.", thread_id=thread_id)
-                return
-                
             if arg:
                 self.settings["model"] = arg.strip()
                 self._save_settings()
                 self.send_message(
                     chat_id,
-                    f"✅ Đã đổi mô hình AI sang: <b>{arg.strip()}</b>",
+                    f"✅ Model: <code>{html.escape(arg.strip())}</code>",
                     reply_to_message_id=msg_id,
                     thread_id=thread_id,
                 )
                 return
-
-            keyboard = {
-                "inline_keyboard": [
-                    [
-                        {"text": "🧠 Gemini 3.7 Flash", "callback_data": "setmodel:gemini-3.7-flash"},
-                    ],
-                    [
-                        {"text": "💎 Gemini 1.5 Pro", "callback_data": "setmodel:gemini-1.5-pro"},
-                    ],
-                    [
-                        {"text": "🚀 DeepSeek V4 Pro", "callback_data": "setmodel:deepseek-v4-pro"},
-                    ],
-                    [
-                        {"text": "🐳 DeepSeek V3", "callback_data": "setmodel:deepseek-chat"},
-                        {"text": "🧠 DeepSeek R1", "callback_data": "setmodel:deepseek-reasoner"},
-                    ],
-                ]
-            }
-            curr = self.settings.get("model", "gemini-3.7-flash")
-            self.send_message(
-                chat_id,
-                f"🧠 <b>Cấu hình Mô hình AI (LLM)</b>\n"
-                f"Mô hình hiện tại: <code>{curr}</code>\n\n"
-                f"Chọn mô hình bạn muốn dùng cho Dịch & Tóm tắt:",
-                reply_to_message_id=msg_id,
-                thread_id=thread_id,
-                reply_markup=keyboard,
-            )
+            text, kb = self._render_screen("model")
+            self.send_message(chat_id, text, reply_to_message_id=msg_id, thread_id=thread_id, reply_markup=kb)
             return
-
-
 
         # ── /library hoặc /books ──
         elif cmd in ("/library", "/books"):
-            epubs = [f for f in OUTPUT_DIR.glob("*.epub") if not f.name.startswith(".")]
-            if not epubs:
+            if not self._library_stems():
                 self.send_message(
                     chat_id,
-                    "📚 Thư viện hiện chưa có sách nào. Hãy gửi một file <code>.epub</code> hoặc <code>.pdf</code> vào đây nhé!",
+                    "📚 Thư viện chưa có sách nào. Hãy gửi một file <code>.epub</code> hoặc <code>.pdf</code> vào đây nhé!",
                     reply_to_message_id=msg_id,
                     thread_id=thread_id,
                 )
                 return
-
-            short_books = [f for f in epubs if "_short" in f.stem.lower() or "_shortform" in f.stem.lower()]
-            trans_books = [
-                f for f in epubs
-                if any(t in f.stem.lower() for t in (".vi", "_vi", "_vn", ".vn"))
-                or ("_short" not in f.stem.lower() and "_shortform" not in f.stem.lower())
-            ]
-
-            lines = ["📚 <b>THƯ VIỆN SÁCH ĐÃ XỬ LÝ</b>\n━━━━━━━━━━━━━━━━━━━━\n"]
-            if short_books:
-                lines.append(f"⚡ <b>Bản Tóm Tắt Shortform ({len(short_books)} cuốn):</b>")
-                for i, f in enumerate(short_books[:10], 1):
-                    clean = (
-                        f.stem.replace("_shortform", "")
-                        .replace("_short", "")
-                        .replace("_", " ")
-                    )
-                    lines.append(f"{i}. <b>{clean}</b> ➔ <code>/get {f.stem}</code> (hoặc <code>/quick {f.stem}</code>)")
-                lines.append("")
-
-            if trans_books:
-                lines.append(f"📖 <b>Bản Dịch Tiếng Việt ({len(trans_books)} cuốn):</b>")
-                for i, f in enumerate(trans_books[:10], 1):
-                    clean = (
-                        f.stem.replace(".vi", "")
-                        .replace("_vi", "")
-                        .replace("_vn", "")
-                        .replace("_VN", "")
-                        .replace(".vn", "")
-                        .replace("_", " ")
-                    )
-                    lines.append(f"{i}. <b>{clean}</b> ➔ <code>/get {f.stem}</code>")
-                lines.append("")
-
-            lines.append("━━━━━━━━━━━━━━━━━━━━")
-            lines.append("💡 <i>Gõ lệnh <code>/get &lt;tên sách&gt;</code> để nhận file EPUB ngay tức thì!</i>")
-            self.send_message(chat_id, "\n".join(lines), reply_to_message_id=msg_id, thread_id=thread_id)
+            text, kb = self._render_screen("library")
+            self.send_message(chat_id, text, reply_to_message_id=msg_id, thread_id=thread_id, reply_markup=kb)
             return
 
         # ── /podcast hoặc /audio hoặc /nghe hoặc /podcast_deep hoặc /deepdive ──
@@ -3252,210 +3107,55 @@ class TelegramBookBot:
             reader_name = get_reader_name(voice_code, engine=curr_engine)
             podcast_speed = self.settings.get("podcast_speed", 1.15)
             help_podcast = (
-                "🎙️ <b>TẠO AUDIO PODCAST TÓM TẮT SÁCH (VIENEU AI 48kHz)</b>\n"
-                "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-                "Bot hỗ trợ <b>2 định dạng Audio chuyên biệt</b> phục vụ các nhu cầu tiếp nhận khác nhau:\n\n"
-                "⚡🎙️ <b>1. Podcast Tinh Gọn (Quick Listen - 8–12 phút):</b>\n"
-                "• Cô đọng luận đề cốt lõi, 2-3 bài học đắt giá nhất và 1 hành vi hành động.\n"
-                "• Dùng lệnh: <code>/podcast &lt;tên sách&gt;</code> (hoặc Reply file và gõ <code>/podcast</code>)\n\n"
-                "🧠🎙️ <b>2. Podcast Chuyên Sâu (Deep Dive - 20–30 phút):</b>\n"
-                "• Masterclass đi sâu vào cơ chế hoạt động, phản biện điểm mù tác giả và ma trận Heuristics.\n"
-                "• Dùng lệnh: <code>/podcast_deep &lt;tên sách&gt;</code> (hoặc Reply file và gõ <code>/podcast_deep</code>)\n\n"
-                "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"🗣️ <b>Host hiện tại:</b> <b>{reader_name}</b> (<code>{resolve_voice_code(voice_code, engine=curr_engine)}</code>)\n"
-                f"⚡ <b>Tốc độ đọc:</b> <b>{podcast_speed}x</b> (Gõ <code>/speed</code> để chọn 1.1x / 1.15x / 1.2x)\n"
-                f"👉 Gõ <code>/voice</code> để chọn Host đọc khác (Minh Quân, Thái Sơn, Anh Khôi, Quỳnh Anh...)!"
+                "🎧 <b>Podcast tóm tắt sách</b>\n"
+                "Cách nhanh nhất: gửi file sách rồi bấm nút 🎧.\n\n"
+                "Hoặc reply vào file / gõ tên sách:\n"
+                "• <code>/podcast &lt;tên sách&gt;</code> — bản nhanh ~10 phút\n"
+                "• <code>/podcast_deep &lt;tên sách&gt;</code> — bản chuyên sâu ~25 phút\n\n"
+                f"🗣 Host: <b>{reader_name}</b> · {menus.speed_label(podcast_speed)} — đổi trong /settings"
             )
             self.send_message(chat_id, help_podcast, reply_to_message_id=msg_id, thread_id=thread_id)
             return
 
         # ── /voice hoặc /giongdoc ──
         elif cmd in ("/voice", "/giongdoc"):
-            if not self.is_authorized(from_user, chat):
-                self.send_message(chat_id, "🔒 Bạn chưa có quyền dùng bot.", thread_id=thread_id)
-                return
-
-            curr_engine = self.settings.get("engine", "zerotts")
             if arg:
-                code = resolve_voice_code(arg, engine=curr_engine)
+                code = resolve_voice_code(arg, engine=self.settings.get("engine", "zerotts"))
                 if code in POPULAR_VOICES:
-                    self.settings["voice"] = code
-                    if code in ZEROTTS_POPULAR_VOICES:
-                        self.settings["engine"] = "zerotts"
-                    elif code in VIENEU_POPULAR_VOICES:
-                        self.settings["engine"] = "vieneu"
-                    self._save_settings()
-                    r_name = get_reader_name(code, engine=self.settings.get("engine"))
-                    self.send_message(
-                        chat_id,
-                        f"✅ Đã chọn giọng đọc Podcast: <b>{r_name}</b> (<code>{code}</code>)",
-                        reply_to_message_id=msg_id,
-                        thread_id=thread_id,
-                    )
+                    note = self._apply_voice_engine(voice=code)
+                    self.send_message(chat_id, f"✅ {note}", reply_to_message_id=msg_id, thread_id=thread_id)
                     return
-
-            current_voice = resolve_voice_code(self.settings.get("voice"), engine=curr_engine)
-            current_name = get_reader_name(current_voice, engine=curr_engine)
-            curr_speed = self.settings.get("podcast_speed", 1.15)
-
-            keyboard = {
-                "inline_keyboard": [
-                    [
-                        {"text": f"{'✅ ' if current_voice == 'maichi' else ''}🎙️ Mai Chi (Nữ nhẹ nhàng)", "callback_data": "setvoice:maichi"},
-                        {"text": f"{'✅ ' if current_voice == 'giahuy' else ''}☕ Gia Huy (Nam trầm ấm)", "callback_data": "setvoice:giahuy"},
-                    ],
-                    [
-                        {"text": f"{'✅ ' if current_voice == 'baotrang' else ''}📰 Bảo Trang (Nữ tin tức)", "callback_data": "setvoice:baotrang"},
-                        {"text": f"{'✅ ' if current_voice == 'kimoanh' else ''}🌸 Kim Oanh (Nữ ấm áp)", "callback_data": "setvoice:kimoanh"},
-                    ],
-                    [
-                        {"text": f"{'✅ ' if current_voice == 'quangminh' else ''}⚡ Quang Minh (Nam dứt khoát)", "callback_data": "setvoice:quangminh"},
-                        {"text": f"{'✅ ' if current_voice == 'huuduc' else ''}📖 Hữu Đức (Nam điềm đạm)", "callback_data": "setvoice:huuduc"},
-                    ],
-                    [
-                        {"text": f"{'✅ ' if current_voice == 'Minh Quân' else ''}🦜 VieNeu - Minh Quân", "callback_data": "setvoice:Minh Quân"},
-                        {"text": f"{'✅ ' if current_voice == 'Thái Sơn' else ''}🦜 VieNeu - Thái Sơn", "callback_data": "setvoice:Thái Sơn"},
-                    ],
-                    [
-                        {"text": "⚙️ Chọn TTS Engine (/engine)", "callback_data": "cmd_engine"},
-                    ],
-                ]
-            }
-
-            eng_title = "ZeroTTS 48kHz (Real-Time CPU)" if curr_engine == "zerotts" else ("VieNeu-TTS 48kHz" if curr_engine == "vieneu" else "Vbee Cloud")
-            voice_msg = (
-                "🗣️ <b>CÀI ĐẶT GIỌNG ĐỌC PODCAST (ZEROTTS & VIENEU)</b>\n"
-                "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-                f"Giọng đọc hiện tại: <b>{current_name}</b> (<code>{current_voice}</code>)\n"
-                f"Công nghệ TTS: <b>{eng_title}</b>\n"
-                f"Tốc độ đọc: <b>{curr_speed}x</b> (Gõ <code>/speed</code> để đổi tốc độ)\n\n"
-                "Bấm chọn giọng Host bạn muốn người dẫn chuyện cho các tập Audio Podcast:"
-            )
-            self.send_message(chat_id, voice_msg, reply_to_message_id=msg_id, thread_id=thread_id, reply_markup=keyboard)
+            text, kb = self._render_screen("voice")
+            self.send_message(chat_id, text, reply_to_message_id=msg_id, thread_id=thread_id, reply_markup=kb)
             return
 
         # ── /engine hoặc /tts ──
         elif cmd in ("/engine", "/tts"):
-            if not self.is_authorized(from_user, chat):
-                self.send_message(chat_id, "🔒 Bạn chưa có quyền dùng bot.", thread_id=thread_id)
+            if arg.lower().strip() in menus.ENGINE_LABELS:
+                note = self._apply_voice_engine(engine=arg.lower().strip())
+                self.send_message(chat_id, f"✅ {note}", reply_to_message_id=msg_id, thread_id=thread_id)
                 return
-
-            if arg:
-                clean_eng = arg.lower().strip()
-                if clean_eng in ("zerotts", "vieneu", "vbee"):
-                    self.settings["engine"] = clean_eng
-                    if clean_eng == "zerotts":
-                        self.settings["voice"] = "maichi"
-                    elif clean_eng == "vieneu":
-                        self.settings["voice"] = "Minh Quân"
-                    else:
-                        self.settings["voice"] = "hn_female_maiphuong_vdts_48k-fhg"
-                    self._save_settings()
-                    r_name = get_reader_name(self.settings["voice"], engine=clean_eng)
-                    self.send_message(
-                        chat_id,
-                        f"✅ Đã đổi TTS Engine sang: <b>{clean_eng.upper()}</b> (Host: {r_name})",
-                        reply_to_message_id=msg_id,
-                        thread_id=thread_id,
-                    )
-                    return
-
-            curr_engine = self.settings.get("engine", "zerotts")
-            keyboard = {
-                "inline_keyboard": [
-                    [
-                        {"text": f"{'✅ ' if curr_engine == 'zerotts' else ''}⚡ ZeroTTS (48kHz CPU, Real-Time)", "callback_data": "setengine:zerotts"},
-                    ],
-                    [
-                        {"text": f"{'✅ ' if curr_engine == 'vieneu' else ''}🦜 VieNeu-TTS (48kHz On-device)", "callback_data": "setengine:vieneu"},
-                    ],
-                    [
-                        {"text": f"{'✅ ' if curr_engine == 'vbee' else ''}☁️ Vbee AIVoice (Cloud API)", "callback_data": "setengine:vbee"},
-                    ],
-                ]
-            }
-            curr_title = "ZeroTTS 48kHz (Khuyên dùng)" if curr_engine == "zerotts" else ("VieNeu-TTS 48kHz" if curr_engine == "vieneu" else "Vbee Cloud")
-            engine_msg = (
-                "⚙️ <b>CÀI ĐẶT CÔNG NGHỆ GIỌNG ĐỌC AI (TTS ENGINE)</b>\n"
-                "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-                f"Engine hiện tại: <b>{curr_title}</b>\n\n"
-                "• <b>ZeroTTS</b>: Chạy real-time trên CPU laptop, WER chỉ 1.03%, âm thanh chuẩn 48kHz, đọc song ngữ Anh-Việt liền mạch.\n"
-                "• <b>VieNeu-TTS</b>: Chạy on-device 48kHz, hỗ trợ Voice Cloning tức thì từ file mẫu.\n"
-                "• <b>Vbee AIVoice</b>: Cloud API thương mại.\n\n"
-                "<i>Bấm chọn công nghệ bên dưới hoặc gõ ví dụ: <code>/engine zerotts</code></i>"
-            )
-            self.send_message(chat_id, engine_msg, reply_to_message_id=msg_id, thread_id=thread_id, reply_markup=keyboard)
+            text, kb = self._render_screen("engine")
+            self.send_message(chat_id, text, reply_to_message_id=msg_id, thread_id=thread_id, reply_markup=kb)
             return
 
         # ── /speed hoặc /tocdo ──
         elif cmd in ("/speed", "/tocdo"):
-            if not self.is_authorized(from_user, chat):
-                self.send_message(chat_id, "🔒 Bạn chưa có quyền dùng bot.", thread_id=thread_id)
-                return
-
             if arg:
-                clean_arg = arg.lower().replace("x", "").strip()
                 try:
-                    val = round(float(clean_arg), 2)
-                    if val in (1.1, 1.15, 1.2):
-                        self.settings["podcast_speed"] = val
-                        self._save_settings()
-                        self.send_message(
-                            chat_id,
-                            f"✅ Đã đổi tốc độ đọc Podcast sang: <b>{val}x</b>\n"
-                            f"💡 Các tập Audio Podcast tiếp theo sẽ được tạo ở tốc độ này!",
-                            reply_to_message_id=msg_id,
-                            thread_id=thread_id,
-                        )
-                        return
-                    else:
-                        self.send_message(
-                            chat_id,
-                            f"⚠️ Tốc độ không hợp lệ. Vui lòng chọn một trong các mức: <b>1.1x</b>, <b>1.15x</b>, <b>1.2x</b> (ví dụ: <code>/speed 1.15</code>).",
-                            reply_to_message_id=msg_id,
-                            thread_id=thread_id,
-                        )
-                        return
+                    val = round(float(arg.lower().replace("x", "").strip()), 2)
                 except ValueError:
-                    pass
-
-            curr_speed = float(self.settings.get("podcast_speed", 1.15))
-            keyboard = {
-                "inline_keyboard": [
-                    [
-                        {
-                            "text": f"{'✅ ' if curr_speed == 1.1 else ''}⚡ 1.1x (Thong thả)",
-                            "callback_data": "setspeed:1.1",
-                        },
-                        {
-                            "text": f"{'✅ ' if curr_speed == 1.15 else ''}✨ 1.15x (Mặc định)",
-                            "callback_data": "setspeed:1.15",
-                        },
-                        {
-                            "text": f"{'✅ ' if curr_speed == 1.2 else ''}🚀 1.2x (Hơi nhanh)",
-                            "callback_data": "setspeed:1.2",
-                        },
-                    ]
-                ]
-            }
-
-            speed_msg = (
-                "⚡ <b>CÀI ĐẶT TỐC ĐỘ ĐỌC PODCAST (VIENEU AI)</b>\n"
-                "━━━━━━━━━━━━━━━━━━━━\n\n"
-                f"Tốc độ hiện tại: <b>{curr_speed}x</b>\n\n"
-                "Chọn tốc độ đọc phù hợp với phong cách nghe của bạn:\n"
-                "• <b>1.1x</b>: Thong thả, tự nhiên, rõ ràng từng chi tiết.\n"
-                "• <b>1.15x</b> (Mặc định): Tối ưu, liền mạch và giữ trọn ngữ điệu tự nhiên nhất.\n"
-                "• <b>1.2x</b>: Hơi nhanh, tiết kiệm thời gian, dễ tập trung nắm bắt ý chính.\n\n"
-                "<i>Bấm nút bên dưới để chọn ngay hoặc gõ ví dụ: <code>/speed 1.15</code></i>"
-            )
-            self.send_message(
-                chat_id,
-                speed_msg,
-                reply_to_message_id=msg_id,
-                thread_id=thread_id,
-                reply_markup=keyboard,
-            )
+                    val = None
+                if val in menus.SPEED_CHOICES:
+                    self.settings["podcast_speed"] = val
+                    self._save_settings()
+                    self.send_message(
+                        chat_id, f"✅ Tốc độ podcast: <b>{menus.speed_label(val)}</b>",
+                        reply_to_message_id=msg_id, thread_id=thread_id,
+                    )
+                    return
+            text, kb = self._render_screen("speed")
+            self.send_message(chat_id, text, reply_to_message_id=msg_id, thread_id=thread_id, reply_markup=kb)
             return
 
         # ── /recommend, /weekly, /goy, /radar ──
@@ -3652,7 +3352,7 @@ class TelegramBookBot:
             return
 
         # ── /translate hoặc /dich ──
-        elif cmd in ("/translate", "/dich"):
+        elif cmd == "/translate":
             if not self.is_authorized(from_user, chat):
                 self.send_message(chat_id, "🔒 Bạn chưa có quyền dùng bot.", thread_id=thread_id)
                 return
@@ -3799,32 +3499,51 @@ class TelegramBookBot:
             self.send_message(chat_id, "\n".join(lines), reply_to_message_id=msg_id, thread_id=thread_id)
             return
 
+        # Lệnh không tồn tại: nhắc nhẹ trong chat riêng; im lặng trong nhóm để
+        # không trả lời lệnh của bot khác.
+        elif chat.get("type") == "private":
+            self.send_message(chat_id, UNKNOWN_INPUT_HINT, reply_to_message_id=msg_id, thread_id=thread_id)
+            return
+
     # ── 6. Helper định dạng Bản tóm tắt điều hành 1 trang ──
     def format_executive_brief(self, analysis_path: Path, stem: str) -> str:
+        """Tóm tắt 1 trang cho Telegram.
+
+        Ưu tiên *.brief.json (tóm tắt 1 trang thật, sinh cùng EPUB). Sách tóm tắt
+        bằng phiên bản cũ chỉ có analysis.json → hiện bối cảnh + chủ đề.
+        """
+        esc = html.escape
+        brief_path = analysis_path.with_name(analysis_path.name.replace(".analysis.json", ".brief.json"))
         try:
-            data = json.loads(analysis_path.read_text(encoding="utf-8"))
+            if brief_path.exists():
+                brief = json.loads(brief_path.read_text(encoding="utf-8"))
+                lines = [f"📘 <b>Tóm tắt 1 trang — {esc(brief.get('title_vi') or stem.replace('_', ' '))}</b>", ""]
+                lines += [esc(p) + "\n" for p in brief.get("one_page_summary", [])]
+                lessons = brief.get("lessons") or []
+                if lessons:
+                    lines.append("<b>Các bài trong bản tóm tắt:</b>")
+                    for i, les in enumerate(lessons[:10], 1):
+                        insight = les.get("key_insight") or ""
+                        lines.append(f"{i}. <b>{esc(les.get('title', ''))}</b>" + (f" — {esc(insight)}" if insight else ""))
+                text = "\n".join(lines).strip()
+                # Giới hạn 4096 ký tự của Telegram
+                return text if len(text) <= 4000 else text[:3990].rsplit("\n", 1)[0] + "\n…"
+
+            data = json.loads(analysis_path.read_text(encoding="utf-8-sig"))
             title_vi = data.get("title_vi") or stem.replace("_", " ")
             context = (data.get("book_context") or "").strip()
             audience = (data.get("audience") or "").strip()
             themes = data.get("themes") or []
 
-            lines = [
-                "⚡ <b>BẢN TÓM TẮT ĐIỀU HÀNH (1-PAGE BRIEF)</b>",
-                f"📖 <b>{title_vi}</b>",
-                "━━━━━━━━━━━━━━━━━━━━",
-            ]
+            lines = [f"📘 <b>Tổng quan — {esc(title_vi)}</b>", ""]
             if context:
-                lines.append(f"🎯 <b>Bối cảnh & Luận đề cốt lõi:</b>\n{context}\n")
+                lines.append(f"{esc(context)}\n")
             if audience:
-                lines.append(f"👥 <b>Độc giả mục tiêu:</b>\n{audience}\n")
+                lines.append(f"👥 <b>Dành cho:</b> {esc(audience)}\n")
             if themes:
-                lines.append("📌 <b>3–5 Trụ cột tư duy chính:</b>")
-                for i, theme in enumerate(themes[:5], 1):
-                    lines.append(f"{i}. {theme}")
-                lines.append("")
-            lines.append("━━━━━━━━━━━━━━━━━━━━")
-            lines.append("📱 <i>Bản phân tích chuyên sâu đầy đủ (Shortform Notes, Phản biện đa chiều & Bảng Heuristics) được đính kèm trong file EPUB bên dưới:</i>")
-            return "\n".join(lines)
+                lines.append("<b>Chủ đề chính:</b>")
+                lines += [f"{i}. {esc(str(t))}" for i, t in enumerate(themes[:5], 1)]
+            return "\n".join(lines).strip()
         except Exception as e:
             print(f"Lỗi format 1-page brief: {e}", file=sys.stderr)
             return ""
@@ -4123,7 +3842,9 @@ class TelegramBookBot:
         active_model = self.settings.get("model", "gemini-3.7-flash")
 
         # ── TRƯỜNG HỢP A: TÓM TẮT SHORTFORM (HOẶC CẢ TÓM TẮT & LÀM PODCAST) ──
-        if job_type in ("summarize_book", "sum_and_pod", "both"):
+        # sum_and_pod_quick/deep là job của nút "Tóm tắt + Podcast": trước đây
+        # không nằm trong danh sách này nên job chạy xong mà không làm gì cả.
+        if job_type in ("summarize_book", "sum_and_pod", "sum_and_pod_quick", "sum_and_pod_deep", "both"):
             status_msg = self.send_message(
                 chat_id,
                 f"⚙️ <b>Bắt đầu tóm tắt Shortform:</b> <code>{file_name}</code>\n"
@@ -4186,7 +3907,15 @@ class TelegramBookBot:
                         self.send_message(chat_id, brief_text, reply_to_message_id=msg_id, thread_id=thread_id)
 
                 # Gửi file EPUB
-                book_tags_str = format_tags(generate_topic_tags(stem, getattr(analysis, "book_context", ""), output_type="short"))
+                # Biến `analysis` chưa từng được định nghĩa ở đây → NameError làm hỏng
+                # job ngay sau khi EPUB đã tạo xong. Đọc bối cảnh từ file analysis.
+                book_context = ""
+                try:
+                    if analysis_json.exists():
+                        book_context = json.loads(analysis_json.read_text(encoding="utf-8-sig")).get("book_context", "")
+                except (OSError, ValueError):
+                    pass
+                book_tags_str = format_tags(generate_topic_tags(stem, book_context, output_type="short"))
                 caption = (
                     f"⚡ <b>{stem}</b>\n"
                     f"✨ <i>Bản tóm tắt chuyên sâu phong cách Shortform</i>\n\n"
@@ -4681,9 +4410,9 @@ class TelegramBookBot:
             )
             return
 
-        EBOOK_SHORTFORM_ROOT = Path("/Users/mktmda/Projects/ebook-shortform")
+        EBOOK_SHORTFORM_ROOT = PROJECT_DIR
         render_script = EBOOK_SHORTFORM_ROOT / "scripts" / "render_short_reel.py"
-        venv_python = EBOOK_SHORTFORM_ROOT / ".venv" / "bin" / "python"
+        venv_python = (PROJECT_DIR / ".venv-mac" / "bin" / "python") if (PROJECT_DIR / ".venv-mac" / "bin" / "python").exists() else (PROJECT_DIR / ".venv" / "bin" / "python")
 
         job_uid = uuid.uuid4().hex[:8]
         out_file = EBOOK_SHORTFORM_ROOT / "output" / "reels" / f"{mp3_path.stem}_{job_uid}.mp4"
@@ -4740,10 +4469,23 @@ class TelegramBookBot:
 
     # ── Chế độ Podcast Đầy Đủ + Phản Biện (YouTube, đa giọng, nhiều tập) ──
 
+    MINOR_SPEAKER_SHARE = 0.05
+
+    def _cast_split(self, cast: dict[str, Any]) -> tuple[list[dict], list[dict]]:
+        """(vai chính, vai phụ < 5% thời lượng) — vai phụ gom một dòng cho gọn."""
+        share = cast.get("talk_share") or {}
+        speakers = sorted(cast["speakers"], key=lambda sp: -share.get(sp["id"], 0.0))
+        if not share or len(speakers) <= 3:
+            return speakers, []
+        main = [sp for sp in speakers if share.get(sp["id"], 0.0) >= self.MINOR_SPEAKER_SHARE]
+        minor = [sp for sp in speakers if sp not in main]
+        return (main, minor) if len(main) >= 2 else (speakers, [])
+
     def _cast_keyboard(self, token: str, cast: dict[str, Any]) -> dict[str, Any]:
         """Bàn phím xác nhận dàn giọng: đổi giọng từng vai + nút bắt đầu render."""
         rows = []
-        for sp in cast["speakers"]:
+        main, _minor = self._cast_split(cast)
+        for sp in main:
             sid = sp["id"]
             voice = cast["voice_map"].get(sid, "")
             reader = get_reader_name(voice, engine=cast["engine"])
@@ -4757,28 +4499,52 @@ class TelegramBookBot:
         return {"inline_keyboard": rows}
 
     def _cast_summary_text(self, cast: dict[str, Any]) -> str:
+        source_vi = {
+            "audio": "nghe giọng thật trong video",
+            "markers": "dấu đổi lượt trong phụ đề",
+            "llm": "AI đoán từ lời thoại",
+            "name_labels": "nhãn tên trong kịch bản",
+        }.get(cast["source"], cast["source"])
+        share = cast.get("talk_share") or {}
+        measured = set(cast.get("voice_measured") or [])
+        samples = cast.get("samples") or {}
         lines = [
             f"🎭 <b>XÁC NHẬN DÀN GIỌNG</b>",
             f"━━━━━━━━━━━━━━━━━━━━",
-            f"📺 <b>{cast['title_vi']}</b>",
-            f"🗣️ Phát hiện <b>{len(cast['speakers'])} người nói</b> (nguồn: {cast['source']})",
+            f"📺 <b>{html.escape(cast['title_vi'])}</b>",
+            f"🗣️ <b>{len(cast['speakers'])} người nói</b> (phân vai: {source_vi})",
             "",
         ]
-        for sp in cast["speakers"]:
+        main, minor = self._cast_split(cast)
+        for sp in main:
             voice = cast["voice_map"].get(sp["id"], "")
             reader = get_reader_name(voice, engine=cast["engine"])
             gen = voice_gender(voice, cast["engine"])
             gender_icon = "👩 Nữ" if gen == "female" else "👨 Nam"
             role_vi = "Người dẫn" if sp.get("role") == "host" else "Khách mời"
             detected = {"male": "nam", "female": "nữ"}.get(sp.get("gender"), "chưa rõ")
+            how = "theo giọng" if sp["id"] in measured else "AI đoán"
+            pct = f", {share[sp['id']]:.0%} thời lượng" if sp["id"] in share else ""
             lines.append(
-                f"• <b>{sp.get('name') or sp['id']}</b> ({role_vi}, AI đoán: {detected})\n"
+                f"• <b>{html.escape(sp.get('name') or sp['id'])}</b> ({role_vi}{pct}; {detected}, {how})\n"
                 f"   → {gender_icon} <b>{reader}</b>"
             )
+            sample = samples.get(sp["id"], "")
+            if sample:
+                cut = sample[:60] + ("…" if len(sample) > 60 else "")
+                lines.append(f"   <i>“{html.escape(cut)}”</i>")
+        if minor:
+            parts = [
+                f"{html.escape(sp.get('name') or sp['id'])} → {get_reader_name(cast['voice_map'].get(sp['id'], ''), engine=cast['engine'])}"
+                for sp in minor
+            ]
+            lines.append(f"• <i>{len(minor)} vai phụ (&lt;5%):</i> " + "; ".join(parts))
+        if cast.get("dropped_backchannels"):
+            lines.append(f"🤫 Đã bỏ {cast['dropped_backchannels']} câu đệm ngắn (“Yeah”, “Right”…).")
         lines += [
             "",
             f"⏱️ Dự kiến <b>{cast['est_minutes']:.0f} phút</b> → <b>{cast['n_episodes']} tập</b>",
-            f"🎙️ Phần phản biện đọc bằng giọng dẫn: <b>{cast['host_reader']}</b>",
+            f"🎙️ Lời dẫn & phản biện: <b>{cast['host_reader']}</b>",
             "",
             "<i>Bấm vào một vai để đổi giọng, hoặc bấm ▶️ để bắt đầu.</i>",
         ]
@@ -4841,20 +4607,16 @@ class TelegramBookBot:
         if article.sponsor_note:
             upd(2, f"🚫 Đã cắt {article.sponsor_note}")
 
-        video_info = {
-            "title": getattr(article, "video_title", "") or article.title,
-            "channel": article.author,
-            "description": "",
-        }
+        video_info = video_info_for(article)
 
-        # 2. Phân vai người nói (trên transcript GỐC, nơi marker >> còn nguyên)
-        upd(2, "Đang nhận diện người nói trong video...")
+        # 2. Phân vai người nói: nhận giọng thật từ audio, lỗi thì đoán từ chữ
+        upd(2, "Đang nhận diện người nói từ giọng trong video...")
         try:
             llm = LLMClient(model=active_model)
         except Exception:
             llm = None
         try:
-            plan = detect_speakers(article.text, video_info, llm=llm)
+            plan = detect_video_speakers(article, llm=llm)
         except Exception as e:
             print(f"⚠️ Phân vai lỗi, chuyển sang một giọng: {e}", file=sys.stderr)
             from ebook_translator.core.speakers import SpeakerPlan, Speaker
@@ -4866,13 +4628,14 @@ class TelegramBookBot:
         # 3. Dịch THEO LƯỢT để ranh giới người nói còn khớp với bản tiếng Việt
         upd(3, f"Đang dịch toàn văn ({len(plan.turns)} lượt nói)...")
         try:
-            from ebook_translator.core.article import translate_turns
+            from ebook_translator.core.article import translate_turns, translate_video_title
             vi_turns = translate_turns(
                 plan.turns,
                 llm=llm,
                 title=article.title,
                 author=article.author,
                 on_progress=lambda d, m: upd(3, d),
+                speakers=plan.speakers,
             )
         except Exception as e:
             fail(f"❌ Lỗi khi dịch nội dung: {e}")
@@ -4882,24 +4645,25 @@ class TelegramBookBot:
             return
 
         # Tiêu đề tiếng Việt
-        try:
-            title_vi = llm.complete(
-                system="Dịch tiêu đề sau sang tiếng Việt tự nhiên, súc tích, không thêm ngoặc hay giải thích:",
-                messages=[{"role": "user", "content": article.title}],
-                max_tokens=100,
-            ).strip().strip('"\'*#')
-        except Exception:
-            title_vi = article.title
+        title_vi = translate_video_title(article.title, llm) if llm else article.title
 
-        # 4. Phân vai giọng đọc theo giới tính
+        # 4. Phân vai giọng đọc theo giới tính; người nói nhiều nhận giọng riêng trước,
+        # vai phụ phải dùng chung giọng thì tránh trùng với lượt kề.
         roster = plan.gender_roster(default_gender=voice_gender(host_voice, engine_code) or "male")
         voice_map = pick_voices_for_cast(roster, engine=engine_code, host_voice=host_voice)
+        voice_map = assign_overflow_voices(plan.turns, voice_map, engine=engine_code, reserved={host_voice})
         voice_map["HOST"] = host_voice
         print(f"🎭 Dàn giọng: {describe_cast(voice_map, engine_code)}")
 
+        # Câu mẫu đầu tiên của mỗi vai (bản dịch) để người dùng soát nhận nhầm người.
+        samples: dict[str, str] = {}
+        for sid, text in vi_turns:
+            samples.setdefault(sid, text)
+        turn_times = plan.turn_times if len(plan.turn_times) == len(vi_turns) else []
+
         total_chars = sum(len(t) for _, t in vi_turns)
         est_minutes = estimate_duration_sec("x" * total_chars, engine_code, speed) / 60
-        bitrate_kbps = 128 if est_minutes > 25 else 192
+        bitrate_kbps = podcast_bitrate_kbps()
 
         # Lưu state để render sau khi người dùng xác nhận
         token = uuid.uuid4().hex[:12]
@@ -4909,7 +4673,7 @@ class TelegramBookBot:
             json.dumps({"turns": vi_turns}, ensure_ascii=False), encoding="utf-8"
         )
 
-        n_est = max(1, round(est_minutes / (40 if bitrate_kbps == 128 else 32)))
+        n_est = max(1, round(est_minutes / 40))
         cast = {
             "token": token,
             "url": url,
@@ -4935,6 +4699,15 @@ class TelegramBookBot:
                 for sp in plan.speakers
             ],
             "source": plan.source,
+            "talk_share": {k: round(float(v), 4) for k, v in plan.talk_share.items()},
+            "voice_measured": sorted(plan.voice_measured),
+            "samples": {k: v[:120] for k, v in samples.items()},
+            "dropped_backchannels": plan.dropped_backchannels,
+            "turn_times": turn_times,
+            "video_chapters": [
+                {"start_time": c.get("start_time"), "title": c.get("title")}
+                for c in (article.video_chapters or [])
+            ],
             "est_minutes": est_minutes,
             "n_episodes": n_est,
             "created": time.time(),
@@ -5006,7 +4779,9 @@ class TelegramBookBot:
             plan = SpeakerPlan(
                 speakers=[Speaker(**sp) for sp in cast["speakers"]],
                 turns=vi_turns, source=cast["source"],
+                talk_share=cast.get("talk_share") or {},
             )
+            chapter_marks: list[dict[int, str]] = []
 
             upd("Đang biên soạn chương phản biện và chia tập...")
             episodes = build_full_podcast_turns(
@@ -5019,6 +4794,9 @@ class TelegramBookBot:
                 speed=speed,
                 bitrate_kbps=cast["bitrate_kbps"],
                 llm=LLMClient(model=self.settings.get("model", "gemini-3.7-flash")),
+                turn_times=cast.get("turn_times") or None,
+                video_chapters=cast.get("video_chapters") or None,
+                chapter_marks=chapter_marks,
             )
             if not episodes:
                 self.send_message(chat_id, "❌ Không dựng được kịch bản podcast.", reply_to_message_id=msg_id, thread_id=thread_id)
@@ -5068,6 +4846,8 @@ class TelegramBookBot:
                 speed=speed,
                 bitrate=f"{cast['bitrate_kbps']}k",
                 progress=on_prog,
+                chapter_marks=chapter_marks,
+                cast_notes=cast_notes_lines(plan, cast["voice_map"], engine_code),
             )
             if not paths:
                 self.send_message(chat_id, "❌ Không render được tập nào.", reply_to_message_id=msg_id, thread_id=thread_id)
@@ -5761,43 +5541,29 @@ class TelegramBookBot:
 
     # ── 9. Đăng ký menu lệnh với Telegram API ──
     def register_bot_commands(self) -> None:
-        commands = [
-            {"command": "menu", "description": "📖 Menu & Hướng dẫn sử dụng bot"},
-            {"command": "article", "description": "🌐 Dịch bài viết từ link & Tạo Audio"},
-            {"command": "podcast", "description": "🎙️ Tạo Audio Podcast tóm tắt sách (ZeroTTS 48kHz)"},
-            {"command": "rss", "description": "🚗 Link Private RSS cho Apple Podcasts & CarPlay"},
-            {"command": "voice", "description": "🗣️ Chọn giọng đọc AI cho Podcast"},
-            {"command": "engine", "description": "⚙️ Chọn công nghệ TTS (ZeroTTS, VieNeu, Vbee)"},
-            {"command": "speed", "description": "⚡ Cài đặt tốc độ đọc Podcast (1.1x, 1.15x, 1.2x)"},
-            {"command": "recommend", "description": "🌟 Radar sách mới & High-rating tuần này"},
-            {"command": "wishlist", "description": "📌 Danh sách sách muốn đọc đã lưu"},
-            {"command": "library", "description": "📚 Thư viện sách đã dịch & tóm tắt"},
-            {"command": "translate", "description": "📖 Dịch sách toàn văn sang tiếng Việt"},
-            {"command": "summarize", "description": "⚡ Tóm tắt sách chuyên sâu kiểu Shortform"},
-            {"command": "quick", "description": "⚡ Đọc ngay bản tóm tắt điều hành 1 trang"},
-            {"command": "glossary", "description": "📑 Tra cứu bảng thuật ngữ song ngữ"},
-            {"command": "ask", "description": "🧠 Hỏi đáp phản biện với nội dung sách"},
-            {"command": "mode", "description": "⚙️ Cài đặt chế độ xử lý mặc định"},
-            {"command": "model", "description": "🧠 Chọn mô hình AI (Flash / Pro)"},
-            {"command": "sponsorblock", "description": "🚫 Bật/tắt cắt quảng cáo tài trợ trong video"},
-            {"command": "status", "description": "🟢 Kiểm tra hàng đợi & hệ thống"},
-            {"command": "jobs", "description": "🔐 Admin: xem các job bền vững"},
-            {"command": "job", "description": "🔐 Admin: xem chi tiết một job"},
-            {"command": "retry", "description": "🔐 Admin: retry lỗi transient"},
-            {"command": "review", "description": "🔐 Admin: xác nhận delivery UNKNOWN"},
-            {"command": "cancel", "description": "🔐 Admin: hủy job chưa chạy"},
-            {"command": "heal", "description": "🤖 Antigravity Auto-Heal: Tự sửa lỗi code & hệ thống"},
-            {"command": "heallog", "description": "📋 Lịch sử các lần Antigravity tự sửa lỗi"},
-            {"command": "help", "description": "❓ Trợ giúp nhanh cách gửi sách"},
-        ]
-        try:
-            r = requests.post(f"{self.api_url}/setMyCommands", json={"commands": commands}, timeout=10)
-            if r.status_code == 200 and r.json().get("ok"):
-                print("📋 Đã đồng bộ menu lệnh Dịch & Tóm Tắt Sách với Telegram (gợi ý tự động khi gõ '/')")
-            else:
-                print(f"[Telegram] setMyCommands trả về lỗi: {r.text}", file=sys.stderr)
-        except Exception as e:
-            print(f"[Telegram] Lỗi setMyCommands: {e}", file=sys.stderr)
+        """Đăng ký gợi ý lệnh khi gõ "/".
+
+        Mọi người thấy 8 lệnh chính; admin (chat riêng với từng user trong
+        allowed_users) thấy thêm các lệnh quản trị. Lệnh cũ vẫn chạy như alias ẩn.
+        """
+        public = [{"command": c, "description": d} for c, d in menus.PUBLIC_COMMANDS]
+        admin = public + [{"command": c, "description": d} for c, d in menus.ADMIN_COMMANDS]
+
+        requests_to_send: list[dict[str, Any]] = [{"commands": public}]
+        for user_id in sorted(self.allowed_users):
+            requests_to_send.append({"commands": admin, "scope": {"type": "chat", "chat_id": user_id}})
+
+        ok = 0
+        for payload in requests_to_send:
+            try:
+                r = requests.post(f"{self.api_url}/setMyCommands", json=payload, timeout=10)
+                if r.status_code == 200 and r.json().get("ok"):
+                    ok += 1
+                else:
+                    print(f"[Telegram] setMyCommands trả về lỗi: {r.text}", file=sys.stderr)
+            except Exception as e:
+                print(f"[Telegram] Lỗi setMyCommands: {e}", file=sys.stderr)
+        print(f"📋 Đã đồng bộ menu lệnh ({len(public)} lệnh chính, {ok}/{len(requests_to_send)} phạm vi)")
 
     # ── 10. Vòng lặp chính Long-polling ──
     def run(self) -> None:
