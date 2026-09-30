@@ -2,11 +2,19 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from ebook_translator.core.podcast_cloud import CHANNEL_COVER_KEYS, select_within_budget, sync_to_r2
+from ebook_translator.core.podcast_cloud import (
+    CHANNEL_COVER_KEYS,
+    check_r2,
+    describe_feed_origin,
+    notify_failure,
+    select_within_budget,
+    sync_to_r2,
+)
 
 
 class FakeS3:
@@ -14,6 +22,10 @@ class FakeS3:
         self.objects = dict(objects or {})
         self.deleted = []
         self.put_keys = []
+
+    def head_bucket(self, Bucket):
+        if getattr(self, "broken", False):
+            raise PermissionError("AccessDenied")
 
     def list_objects_v2(self, **kwargs):
         return {"Contents": [{"Key": k, "Size": v} for k, v in self.objects.items()], "IsTruncated": False}
@@ -107,6 +119,71 @@ class SyncToR2Tests(CloudTestCase):
         s3 = FakeS3({"audio/partial.mp3": 9})
         self.sync([], s3)
         self.assertEqual(s3.deleted, [])
+
+    def test_empty_kept_never_touches_r2(self) -> None:
+        # Ổ lưu trữ chưa mount → 0 tập: không được ghi feed rỗng đè feed đang phát
+        _write(self.archive / "audio" / "old.mp3", 7)
+        s3 = FakeS3({"audio/old.mp3": 7})
+        result = self.sync([], s3)
+        self.assertEqual(result, {"uploaded": [], "deleted": [], "kept_back": []})
+        self.assertEqual(s3.put_keys, [])
+        self.assertEqual(s3.deleted, [])
+        self.assertIn("audio/old.mp3", s3.objects)
+
+
+class CheckR2Tests(CloudTestCase):
+    def check(self, s3, headers, feed_size=10):
+        feed = _write(self.tmp / "feed.xml", feed_size)
+        return check_r2(
+            client=s3, bucket="b", feed_path=feed, public_url="https://example.test/feed.xml",
+            fetch_public=lambda url: (200, headers),
+        )
+
+    def test_ok_when_feed_matches_and_served_by_r2(self) -> None:
+        s3 = FakeS3({"feed.xml": 10, "audio/a.mp3": 5})
+        self.assertTrue(self.check(s3, {"content-type": "application/rss+xml; charset=utf-8"}))
+
+    def test_fails_when_feed_missing_on_r2(self) -> None:
+        self.assertFalse(self.check(FakeS3({}), {"content-type": "application/rss+xml"}))
+
+    def test_fails_when_feed_differs_from_local(self) -> None:
+        s3 = FakeS3({"feed.xml": 99})
+        self.assertFalse(self.check(s3, {"content-type": "application/rss+xml"}))
+
+    def test_fails_when_bucket_unreachable(self) -> None:
+        s3 = FakeS3({"feed.xml": 10})
+        s3.broken = True
+        self.assertFalse(self.check(s3, {"content-type": "application/rss+xml"}))
+
+    def test_describe_feed_origin(self) -> None:
+        self.assertIn("R2", describe_feed_origin({"content-type": "application/rss+xml; charset=utf-8"}))
+        self.assertIn("tunnel", describe_feed_origin({"content-type": "application/xml; charset=utf-8"}))
+        self.assertEqual(describe_feed_origin({}), "không xác định")
+
+
+class NotifyFailureTests(CloudTestCase):
+    def test_no_credentials_means_no_alert_and_no_state(self) -> None:
+        state = self.tmp / "alert"
+        with mock.patch("ebook_translator.core.podcast_cloud._cfg", return_value=""):
+            self.assertFalse(notify_failure("boom", state_path=state, now=1000.0))
+        self.assertFalse(state.exists())
+
+    def test_cooldown_suppresses_repeat_alert(self) -> None:
+        state = self.tmp / "alert"
+        state.write_text("1000.0")
+        with mock.patch("ebook_translator.core.podcast_cloud._cfg", return_value="x"), \
+                mock.patch("requests.post") as post:
+            self.assertFalse(notify_failure("boom", state_path=state, now=1000.0 + 60))
+            post.assert_not_called()
+
+    def test_sends_after_cooldown_and_records_time(self) -> None:
+        state = self.tmp / "alert"
+        state.write_text("1000.0")
+        with mock.patch("ebook_translator.core.podcast_cloud._cfg", return_value="9"), \
+                mock.patch("requests.post") as post:
+            self.assertTrue(notify_failure("boom", state_path=state, now=1000.0 + 7200))
+            post.assert_called_once()
+        self.assertEqual(float(state.read_text()), 1000.0 + 7200)
 
 
 if __name__ == "__main__":

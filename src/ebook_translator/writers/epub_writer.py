@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+
 from ebooklib import epub
 
 from ebook_translator.models import Book, TocEntry
@@ -15,9 +17,19 @@ h1 + p, h2 + p, h3 + p, img + p { text-indent: 0; }
 """
 
 
+def stable_identifier(book: Book) -> str:
+    """dc:identifier on dinh giua cac lan chay (hash() cua Python bi random hoa moi process).
+
+    Ket hop ca title goc, title dich va tac gia de ban tom tat va ban dich toan van
+    cua cung mot cuon khong trung ma nhau trong thu vien Apple Books.
+    """
+    key = "\x1f".join((book.title, book.title_translated, book.author))
+    return f"ebook-translator-{hashlib.sha1(key.encode('utf-8')).hexdigest()[:16]}"
+
+
 def write_epub(book: Book, output_path: str) -> None:
     eb = epub.EpubBook()
-    eb.set_identifier(f"ebook-translator-{abs(hash(book.title)):x}")
+    eb.set_identifier(stable_identifier(book))
     eb.set_title(book.title_translated or book.title)
     eb.set_language("vi")
     if book.author:

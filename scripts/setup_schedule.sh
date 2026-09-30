@@ -16,6 +16,13 @@
 #   ./scripts/setup_schedule.sh bot-status
 #   ./scripts/setup_schedule.sh bot-uninstall
 #   ./scripts/setup_schedule.sh bot-logs
+#
+#   -- Dịch vụ đồng bộ epub sang Apple Books (iCloud):
+#   ./scripts/setup_schedule.sh books-install
+#   ./scripts/setup_schedule.sh books-status
+#   ./scripts/setup_schedule.sh books-run          # copy epub mới ngay bây giờ
+#   ./scripts/setup_schedule.sh books-dry-run      # xem trước, không copy
+#   ./scripts/setup_schedule.sh books-uninstall
 # =============================================================================
 set -euo pipefail
 
@@ -31,6 +38,11 @@ DAILY_DEST="$HOME/Library/LaunchAgents/$DAILY_PLIST"
 BOT_PLIST="com.mktmda.hearo-bot.plist"
 BOT_SRC="$SCRIPT_DIR/$BOT_PLIST"
 BOT_DEST="$HOME/Library/LaunchAgents/$BOT_PLIST"
+
+# 3. Apple Books Sync Service (copy epub trong output/ vào iCloud Books)
+BOOKS_PLIST="com.mktmda.hearo-books-sync.plist"
+BOOKS_SRC="$SCRIPT_DIR/$BOOKS_PLIST"
+BOOKS_DEST="$HOME/Library/LaunchAgents/$BOOKS_PLIST"
 
 # Legacy plists for clean migration
 LEGACY_DAILY_DEST="$HOME/Library/LaunchAgents/com.mktmda.ebook-shortform.plist"
@@ -82,7 +94,14 @@ case "$ACTION" in
             echo "   ⚪ Chưa kích hoạt (Bật bằng: ./scripts/setup_schedule.sh bot-install)"
         fi
         echo ""
-        echo "3️⃣  Radar Sách Mới & High-Rating Tuần Này (Amazon, Goodreads):"
+        echo "3️⃣  Đồng bộ epub sang Apple Books (iCloud):"
+        if launchctl list | grep -q "com.mktmda.hearo-books-sync"; then
+            echo "   🟢 Đang HOẠT ĐỘNG (epub mới trong output/ tự vào Books)"
+        else
+            echo "   ⚪ Chưa kích hoạt (Bật bằng: ./scripts/setup_schedule.sh books-install)"
+        fi
+        echo ""
+        echo "4️⃣  Radar Sách Mới & High-Rating Tuần Này (Amazon, Goodreads):"
         echo "   🌟 Tự động đẩy qua Telegram Bot vào Thứ Hai 09:00 hàng tuần"
         echo "   💡 Kiểm tra nhanh: ./scripts/setup_schedule.sh weekly-dry-run"
         echo "   🚀 Bắn tin ngay:    ./scripts/setup_schedule.sh weekly-run"
@@ -157,6 +176,38 @@ case "$ACTION" in
         echo "✅ Đã gỡ bỏ Telegram Bot."
         ;;
 
+    # ── Đồng bộ epub sang Apple Books ──
+    books-install)
+        echo "📚 Đang cài đặt dịch vụ đồng bộ epub sang Apple Books..."
+        install_service "$BOOKS_SRC" "$BOOKS_DEST" "com.mktmda.hearo-books-sync"
+        echo "✅ Epub mới trong output/ sẽ tự được copy vào iCloud Books."
+        echo "📝 Log: $PROJECT_DIR/logs/books_sync.stdout.log (lỗi: books_sync.stderr.log)"
+        ;;
+
+    books-status)
+        echo "📚 Trạng thái đồng bộ Apple Books:"
+        if launchctl list | grep -q "com.mktmda.hearo-books-sync"; then
+            echo "   🟢 Đang HOẠT ĐỘNG"
+            launchctl list | grep "com.mktmda.hearo-books-sync"
+        else
+            echo "   ⚪ Chưa chạy. Bật bằng: ./scripts/setup_schedule.sh books-install"
+        fi
+        ;;
+
+    books-run)
+        "$PROJECT_DIR/.venv-mac/bin/python" "$SCRIPT_DIR/sync_to_apple_books.py"
+        ;;
+
+    books-dry-run)
+        "$PROJECT_DIR/.venv-mac/bin/python" "$SCRIPT_DIR/sync_to_apple_books.py" --dry-run
+        ;;
+
+    books-uninstall)
+        echo "🗑️  Đang gỡ dịch vụ đồng bộ Apple Books..."
+        uninstall_service "$BOOKS_DEST" "com.mktmda.hearo-books-sync"
+        echo "✅ Đã gỡ bỏ dịch vụ đồng bộ Apple Books."
+        ;;
+
     # ── Radar Gợi Ý Sách Tuần ──
     weekly-run)
         echo "🌟 Kích hoạt gửi bản tin Radar Sách Hay Tuần Này tới Telegram..."
@@ -170,7 +221,7 @@ case "$ACTION" in
 
     *)
         echo "Lựa chọn không hợp lệ: $ACTION"
-        echo "Cách dùng: $0 {status|install-all|schedule-install|schedule-uninstall|bot-install|bot-status|bot-logs|bot-uninstall|weekly-run|weekly-dry-run}"
+        echo "Cách dùng: $0 {status|install-all|schedule-install|schedule-uninstall|bot-install|bot-status|bot-logs|bot-uninstall|books-install|books-status|books-run|books-dry-run|books-uninstall|weekly-run|weekly-dry-run}"
         exit 1
         ;;
 esac

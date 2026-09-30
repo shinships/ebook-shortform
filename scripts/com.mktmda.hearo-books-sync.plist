@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.mktmda.hearo-books-sync</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/mktmda/Projects/hearo/.venv-mac/bin/python</string>
+        <string>/Users/mktmda/Projects/hearo/scripts/sync_to_apple_books.py</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>/Users/mktmda/Projects/hearo</string>
+
+    <!-- Chạy ngay khi output/ có epub mới hoặc bị đổi -->
+    <key>WatchPaths</key>
+    <array>
+        <string>/Users/mktmda/Projects/hearo/output</string>
+    </array>
+
+    <!-- Lưới an toàn 5 phút/lần: nhặt lại epub trước đó bị bỏ qua vì đang ghi dở -->
+    <key>StartInterval</key>
+    <integer>300</integer>
+
+    <key>ThrottleInterval</key>
+    <integer>30</integer>
+
+    <!-- Nhật ký xuất ra logs/ -->
+    <key>StandardOutPath</key>
+    <string>/Users/mktmda/Projects/hearo/logs/books_sync.stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/mktmda/Projects/hearo/logs/books_sync.stderr.log</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PYTHONUNBUFFERED</key>
+        <string>1</string>
+        <key>PATH</key>
+        <string>/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin</string>
+    </dict>
+</dict>
+</plist>

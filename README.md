@@ -423,6 +423,39 @@ python scripts/generate_fisher_summaries.py
   python scripts/send_to_telegram.py output/sach_short.epub --caption "📚 Sách tóm tắt mới"
   ```
 
+### 7. Phát podcast khi Mac tắt (Cloudflare R2)
+
+Mặc định `PODCAST_SERVER_BASE_URL` trỏ về chính máy Mac qua Cloudflare Tunnel, nên Mac tắt/ngủ là Apple Podcasts không tải được feed lẫn MP3. Giải pháp: đặt kênh trên **Cloudflare R2** — mỗi lần tạo tập, MP3 + `feed.xml` được đẩy lên R2 và `podcast.homnayai.com` phục vụ trực tiếp từ đó (Mac chỉ cần bật lúc *tạo* tập, không cần bật lúc *nghe*). URL feed giữ nguyên nên Apple Podcasts không phải đăng ký lại.
+
+1. Cloudflare → R2 → **Manage API Tokens** → tạo token *Object Read & Write* cho bucket, rồi điền 4 biến vào `.env`: `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET` (xem `.env.example`).
+2. Kiểm tra và backfill:
+   ```bash
+   python -m ebook_translator.core.podcast_cloud --check      # credentials, bucket, ai đang phục vụ feed
+   python -m ebook_translator.core.podcast_cloud --dry-run    # xem sẽ upload gì
+   python -m ebook_translator.core.podcast_cloud              # upload thật (feed ghi sau cùng)
+   ```
+3. Chuyển hostname sang R2: xoá bản ghi CNAME tunnel của `podcast.homnayai.com`, rồi R2 → bucket → **Settings → Custom Domains** → thêm `podcast.homnayai.com` (gián đoạn vài phút, Apple Podcasts tự thử lại).
+4. Chạy lại `--check`: dòng "Feed công khai đang được phục vụ bởi" phải là **R2**. Kiểm thêm `curl -I -H 'Range: bytes=0-1' https://podcast.homnayai.com/audio/<file>.mp3` trả `206`.
+5. Dừng tunnel không còn dùng: `launchctl unload ~/Library/LaunchAgents/com.mktmda.podcast-tunnel.plist`.
+
+Lưu ý: nếu ổ `/Volumes/Media 1Tb` chưa mount, việc đồng bộ tự bỏ qua để không đẩy feed rỗng lên R2; lỗi đồng bộ được báo qua Telegram (tối đa 1 lần/giờ). Feed được cache 5 phút, tập mới hiện trong ≤ 5 phút sau khi tạo xong.
+
+### 8. Đồng bộ epub tóm tắt sang Apple Books (iCloud)
+
+Apple Books không đọc MOBI/AZW3 — epub do pipeline tạo ra chính là định dạng đúng. Bật dịch vụ nền để mọi epub mới trong `output/` tự được copy vào thư mục iCloud Books, rồi iCloud đẩy sang iPhone/iPad/Mac (Telegram vẫn gửi như cũ):
+
+```bash
+./scripts/setup_schedule.sh books-dry-run   # xem trước sẽ copy gì
+./scripts/setup_schedule.sh books-install   # bật dịch vụ nền (WatchPaths output/ + quét mỗi 5 phút)
+./scripts/setup_schedule.sh books-run       # copy ngay bây giờ
+./scripts/setup_schedule.sh books-status
+```
+
+- Cần bật iCloud cho Books: iPhone **Cài đặt → Apple ID → iCloud → Books**; Mac **System Settings → Apple ID → iCloud → Drive**.
+- Mỗi epub chỉ được copy một lần (`logs/.books_synced.json`) nên sách bạn xoá trong Books không tự hiện lại; build lại bản mới (kích thước/thời gian đổi) sẽ được copy lại. Đổi thư mục đích bằng `APPLE_BOOKS_DIR` trong `.env`.
+- Nếu log `logs/books_sync.stderr.log` báo `Operation not permitted`, cấp *Full Disk Access* cho `/bin/zsh` hoặc python trong `.venv-mac` (System Settings → Privacy & Security).
+- `dc:identifier` của epub giờ ổn định giữa các lần build, để Books nhận ra đúng một cuốn khi bạn tạo lại.
+
 ---
 
 ## Ảnh bìa & Xử lý hình ảnh

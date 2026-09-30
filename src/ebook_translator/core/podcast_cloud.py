@@ -10,7 +10,7 @@ Cấu hình trong .env:
     R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET
     R2_MAX_GB (tuỳ chọn), DRIVE_ARCHIVE_DIR (thư mục trong Google Drive for desktop)
 
-Chạy tay:  python -m ebook_translator.core.podcast_cloud [--dry-run]
+Chạy tay:  python -m ebook_translator.core.podcast_cloud [--check | --dry-run]
 """
 
 from __future__ import annotations
@@ -18,12 +18,17 @@ from __future__ import annotations
 import argparse
 import os
 import shutil
+import time
+import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ebook_translator.core.podcast_rss import PODCASTS_DIR, PROJECT_DIR, _read_env_value
 
 DEFAULT_R2_MAX_GB = 9.5
+# Tối thiểu giữa hai lần báo lỗi Telegram, tránh spam khi mỗi lần tạo tập đều lỗi giống nhau
+ALERT_COOLDOWN_SECONDS = 3600
+ALERT_STATE_PATH = PROJECT_DIR / "logs" / ".r2_last_alert"
 FEED_KEYS = ("feed.xml", "podcast.rss", "rss")
 # Các URL ảnh bìa kênh mà podcast_server.py từng phục vụ — giữ đủ để link cũ không chết
 CHANNEL_COVER_KEYS = ("cover.jpg", "cover_v2.jpg", "cover_v3.jpg", "cover_v4.jpg", "cover.png")
@@ -182,6 +187,12 @@ def sync_to_r2(
 
     Thứ tự upload file → feed → xoá đảm bảo feed không bao giờ trỏ tới file chưa có.
     """
+    # Ổ ngoài chưa mount → output/podcasts là symlink treo → quét ra 0 tập. Tuyệt đối không
+    # đẩy feed rỗng đè lên feed đang phát, cũng không dọn object nào.
+    if not kept:
+        print("⚠️ Không có tập nào để đồng bộ (ổ lưu trữ chưa mount?) — bỏ qua R2, giữ nguyên feed hiện tại.")
+        return {"uploaded": [], "deleted": [], "kept_back": []}
+
     client = client or _r2_client()
     bucket = bucket or _cfg("R2_BUCKET")
     archive = archive_dir if archive_dir is not None else drive_archive_dir()
@@ -241,6 +252,31 @@ def sync_to_r2(
     return {"uploaded": uploaded, "deleted": deleted, "kept_back": kept_back}
 
 
+def notify_failure(message: str, state_path: Optional[Path] = None, now: Optional[float] = None) -> bool:
+    """Báo lỗi đồng bộ qua Telegram (tối đa 1 lần / giờ). Không bao giờ ném lỗi."""
+    state = state_path or ALERT_STATE_PATH
+    now = time.time() if now is None else now
+    try:
+        if state.is_file() and now - float(state.read_text().strip() or 0) < ALERT_COOLDOWN_SECONDS:
+            return False
+        token, chat_id = _cfg("TELEGRAM_BOT_TOKEN"), _cfg("TELEGRAM_CHAT_ID")
+        if not token or not chat_id:
+            return False
+        import requests
+
+        payload: Dict[str, Any] = {"chat_id": chat_id, "text": f"⚠️ Podcast R2: {message}"[:3500]}
+        topic = _cfg("TELEGRAM_TOPIC_ID")
+        if topic.isdigit():
+            payload["message_thread_id"] = int(topic)
+        requests.post(f"https://api.telegram.org/bot{token}/sendMessage", json=payload, timeout=20)
+        state.parent.mkdir(parents=True, exist_ok=True)
+        state.write_text(str(now))
+        return True
+    except Exception as e:
+        print(f"⚠️ Không gửi được cảnh báo Telegram: {e}")
+        return False
+
+
 def cloud_sync(
     all_episodes: List[Dict[str, Any]],
     kept: List[Dict[str, Any]],
@@ -256,6 +292,73 @@ def cloud_sync(
         sync_to_r2(kept, feed_path, dry_run=dry_run)
     except Exception as e:
         print(f"⚠️ Lỗi đồng bộ R2: {e}")
+        if not dry_run:
+            notify_failure(f"đồng bộ thất bại, kênh trên R2 có thể chưa có tập mới — {type(e).__name__}: {e}")
+
+
+def describe_feed_origin(headers: Dict[str, str]) -> str:
+    """Đoán feed công khai do R2 hay do Mac (qua tunnel) phục vụ, dựa vào header phản hồi.
+
+    R2 trả đúng Content-Type ta đặt khi upload (`application/rss+xml`); FastAPI của
+    podcast_server.py trả `application/xml`.
+    """
+    ctype = headers.get("content-type", "").lower()
+    if ctype.startswith("application/rss+xml"):
+        return "R2 (Mac tắt vẫn nghe được)"
+    if ctype:
+        return "Mac qua tunnel (chưa chuyển DNS sang R2 — Mac tắt là mất kênh)"
+    return "không xác định"
+
+
+def _fetch_public_headers(url: str) -> Tuple[int, Dict[str, str]]:
+    # Cloudflare chặn User-Agent mặc định của urllib (lỗi 1010)
+    req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "Mozilla/5.0 hearo-check"})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return resp.status, {k.lower(): v for k, v in resp.headers.items()}
+
+
+def check_r2(
+    client=None,
+    bucket: Optional[str] = None,
+    feed_path: Optional[Path] = None,
+    public_url: Optional[str] = None,
+    fetch_public: Callable[[str], Tuple[int, Dict[str, str]]] = _fetch_public_headers,
+) -> bool:
+    """Kiểm tra cấu hình R2 và cho biết feed công khai hiện đang do ai phục vụ. True nếu ổn."""
+    from ebook_translator.core.podcast_rss import get_base_url
+
+    ok = True
+    client = client or _r2_client()
+    bucket = bucket or _cfg("R2_BUCKET")
+    feed_path = feed_path or (PODCASTS_DIR / "feed.xml")
+
+    try:
+        client.head_bucket(Bucket=bucket)
+        objects = _list_objects(client, bucket)
+    except Exception as e:
+        print(f"❌ Không truy cập được bucket '{bucket}': {type(e).__name__}: {e}")
+        return False
+    audio = {k: v for k, v in objects.items() if k.startswith("audio/")}
+    print(f"✅ Bucket '{bucket}': {len(objects)} object, {len(audio)} audio ({sum(audio.values()) / 1024**3:.2f} GB)")
+
+    if "feed.xml" not in objects:
+        print("⚠️ Chưa có feed.xml trên R2 — chạy đồng bộ thật để backfill.")
+        ok = False
+    elif feed_path.is_file():
+        same = objects["feed.xml"] == feed_path.stat().st_size
+        print(f"{'✅' if same else '⚠️'} feed.xml trên R2 {'khớp' if same else 'KHÁC'} bản local ({objects['feed.xml']} vs {feed_path.stat().st_size} byte)")
+        ok = ok and same
+
+    url = (public_url or f"{get_base_url()}/feed.xml")
+    try:
+        status, headers = fetch_public(url)
+        print(f"🌐 {url} → HTTP {status}; Content-Type: {headers.get('content-type', '?')}; "
+              f"cf-cache-status: {headers.get('cf-cache-status', '-')}")
+        print(f"👉 Feed công khai đang được phục vụ bởi: {describe_feed_origin(headers)}")
+    except Exception as e:
+        print(f"⚠️ Không gọi được {url}: {e}")
+        ok = False
+    return ok
 
 
 def main() -> None:
@@ -263,10 +366,14 @@ def main() -> None:
 
     parser = argparse.ArgumentParser(description="Đồng bộ kênh podcast lên R2 + lưu trữ Drive")
     parser.add_argument("--dry-run", action="store_true", help="Chỉ in những gì sẽ upload/xoá")
+    parser.add_argument("--check", action="store_true", help="Kiểm tra credentials/bucket và nơi đang phục vụ feed công khai")
     args = parser.parse_args()
 
     if not r2_enabled():
         raise SystemExit("Thiếu R2_ACCOUNT_ID / R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY / R2_BUCKET trong .env")
+
+    if args.check:
+        raise SystemExit(0 if check_r2() else 1)
 
     if args.dry_run:
         episodes = scan_podcast_episodes()
