@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -641,7 +642,9 @@ _ROSTER_SYSTEM = (
     "4. Tên thật lấy từ lời tự giới thiệu, cách người khác gọi, tiêu đề hoặc mô tả. Nếu không "
     "xác định được, đặt name là mô tả ngắn tiếng Việt, khác nhau giữa các vai (ví dụ 'Người dẫn', "
     "'Khách mời nữ', 'Trợ lý AI').\n"
-    "5. CHỈ trả về JSON hợp lệ, không giải thích, không rào markdown."
+    "5. Nếu hai mã rõ ràng là CÙNG MỘT NGƯỜI (cùng tên thật, nhận giọng tách nhầm một người "
+    "thành hai), hãy đặt CÙNG một name cho cả hai mã.\n"
+    "6. CHỈ trả về JSON hợp lệ, không giải thích, không rào markdown."
 )
 
 _ROSTER_SCHEMA = (
@@ -998,6 +1001,83 @@ def _build_roster(
     ]
 
 
+def _name_key(name: str) -> str:
+    """Khoá so sánh tên: bỏ dấu, hạ chữ thường, bỏ ký tự không phải chữ/số."""
+    folded = unicodedata.normalize("NFKD", name or "").replace("đ", "d").replace("Đ", "D")
+    folded = "".join(c for c in folded if not unicodedata.combining(c))
+    return " ".join(re.sub(r"[^\w]+", " ", folded.lower()).split())
+
+
+def _merge_same_name_speakers(
+    speakers: list[Speaker],
+    turns: list[tuple[str, str]],
+    turn_times: list[float],
+    talk_share: dict[str, float],
+    measured: dict[str, str],
+) -> tuple[list[Speaker], list[tuple[str, str]], list[float], dict[str, float], dict[str, str]]:
+    """Gộp các mã người nói mà LLM đặt cùng một tên thật (nhận giọng tách nhầm một người).
+
+    Nhận giọng từ audio có thể chia một người thành nhiều cụm; LLM nhận ra họ cùng
+    tên nhưng nếu giữ nguyên thì bot hiện 2 vai và cấp 2 giọng đọc cho một người.
+    Vai đại diện là vai nói nhiều nhất. Không gộp khi cả hai vai đều có giới tính ĐO
+    từ giọng mà khác nhau — khi đó trùng tên chỉ là nhãn chung chung cho 2 người khác nhau.
+    """
+    by_key: dict[str, list[Speaker]] = {}
+    for sp in speakers:
+        key = _name_key(sp.name)
+        if key and key != _name_key(sp.id):
+            by_key.setdefault(key, []).append(sp)
+
+    remap: dict[str, str] = {}
+    for group in by_key.values():
+        if len(group) < 2:
+            continue
+        group = sorted(group, key=lambda s: -talk_share.get(s.id, 0.0))
+        keeper = group[0]
+        for other in group[1:]:
+            a, b = measured.get(keeper.id), measured.get(other.id)
+            if a and b and a != b:
+                continue
+            remap[other.id] = keeper.id
+    if not remap:
+        return speakers, turns, turn_times, talk_share, measured
+
+    merged_turns: list[tuple[str, str]] = []
+    merged_times: list[float] = []
+    for i, (sid, text) in enumerate(turns):
+        sid = remap.get(sid, sid)
+        if merged_turns and merged_turns[-1][0] == sid:
+            merged_turns[-1] = (sid, f"{merged_turns[-1][1]} {text}".strip())
+        else:
+            merged_turns.append((sid, text))
+            if turn_times:
+                merged_times.append(turn_times[i])
+
+    new_share = dict(talk_share)
+    new_measured = dict(measured)
+    new_speakers = list(speakers)
+    for gone, keep_id in remap.items():
+        keeper = next(s for s in new_speakers if s.id == keep_id)
+        dup = next(s for s in new_speakers if s.id == gone)
+        if dup.role == "host":
+            keeper.role = "host"
+        keeper.confidence = max(keeper.confidence, dup.confidence)
+        if keeper.gender not in ("male", "female") and dup.gender in ("male", "female"):
+            keeper.gender = dup.gender
+        if gone in new_share:
+            new_share[keep_id] = new_share.get(keep_id, 0.0) + new_share.pop(gone)
+        if gone in new_measured and keep_id not in new_measured:
+            new_measured[keep_id] = new_measured[gone]
+        new_measured.pop(gone, None)
+        new_speakers = [s for s in new_speakers if s.id != gone]
+
+    print(
+        "   🧩 [speakers] Gộp vai trùng tên: "
+        + ", ".join(f"{gone}→{keep}" for gone, keep in remap.items())
+    )
+    return new_speakers, merged_turns, merged_times, new_share, new_measured
+
+
 # ── API chính ──
 
 def detect_speakers(
@@ -1142,6 +1222,13 @@ def detect_speakers(
             Speaker(id=sid, name=known_names.get(sid, sid), gender=measured.get(sid, "unknown"))
             for sid in dict.fromkeys(s for s, _ in turns)
         ]
+
+    # Một người bị nhận giọng tách làm nhiều cụm (cùng tên) → gộp lại thành một vai
+    speakers, turns, turn_times, talk_share, measured = _merge_same_name_speakers(
+        speakers, turns, turn_times, talk_share, measured,
+    )
+    if len(speakers) < _MIN_TURNS_FOR_MULTI or len({sid for sid, _ in turns}) < _MIN_TURNS_FOR_MULTI:
+        return _single()
 
     # Người nói đầu tiên mặc định là host nếu LLM không chỉ ra ai cả
     if speakers and not any(s.role == "host" for s in speakers):
