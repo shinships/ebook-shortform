@@ -3652,7 +3652,7 @@ wheels = [
 
 [[package]]
 name = "vieneu"
-version = "3.8.1"
+version = "3.8.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "gradio" },
@@ -3671,9 +3671,9 @@ dependencies = [
     { name = "soxr" },
     { name = "tokenizers" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/01/88/1474f2a85de82461626ba38745b6c130b766828b7785996b8748858c77a3/vieneu-3.8.1.tar.gz", hash = "sha256:56be663c6162e9cef248d4b98a134f052719cbc7e0bb35fed76c755ec2fcbd54", size = 2636780, upload-time = "2026-09-16T14:07:31.997Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/65/4b/6f049079df241b3bb1a4345c2a575a1d535fc0302d6ca604753cb0db4bc1/vieneu-3.8.3.tar.gz", hash = "sha256:c54cfe71039ed77e9d7ebf68a41bd3c313d0b95172aa1aae73b07964e2ab6455", size = 2637961, upload-time = "2026-09-23T10:23:05.66Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/35/03/83c6564f834b90b9fe200c4381a8d8fc506c0697233b1a5b2c3d06d9899f/vieneu-3.8.1-py3-none-any.whl", hash = "sha256:bf24f88ec95f96459756d897b04a118e923536d36bcfcdccd13ba6f8f7d580ba", size = 2642947, upload-time = "2026-09-16T14:07:30.351Z" },
+    { url = "https://files.pythonhosted.org/packages/fc/9c/e7b624412b8a734d6b1cd8ca6209f88a309464b05393c40f2e316ec90885/vieneu-3.8.3-py3-none-any.whl", hash = "sha256:7388d166e65746f5bb075bf8094d324f8131a82393680b712260d6f2f983ef06", size = 2643059, upload-time = "2026-09-23T10:23:03.593Z" },
 ]
 
 [[package]]
