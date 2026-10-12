@@ -833,7 +833,19 @@ def _vi_decimal(num: str) -> str:
     return re.sub(r"^(\d+)\.(\d{1,2})$", r"\1,\2", num)
 
 
+# VieNeu hiểu hậu tố p sát số là "phút"; chỉ mở rộng token độ phân giải video.
+# Không thay mã định danh, đường dẫn, URL hay cách viết thời lượng 10p.
+_RESOLUTION_P_RE = re.compile(
+    r"(?<![\w./:\-])(?:240|360|480|540|576|720|1080|1440|2160|4320)[pP](?![\w/\-])"
+)
+
+
+def _speak_resolution(match: re.Match) -> str:
+    return f"{match.group()[:-1]} pi"
+
+
 _PRONUNCIATION_RULES: list[tuple[re.Pattern, object]] = [
+    (_RESOLUTION_P_RE, _speak_resolution),
     (re.compile(r"\$\s?(\d+(?:[.,]\d+)?)\s?(k|m|bn|b|t|thousand|million|billion|trillion)\b", re.IGNORECASE),
      lambda m: f"{_vi_decimal(m.group(1))} {_MONEY_SCALE[m.group(2).lower()]} đô la"),
     (re.compile(r"\$\s?(\d+(?:[.,]\d+)?)"), r"\1 đô la"),

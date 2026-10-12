@@ -162,6 +162,23 @@ def test_pronunciation_rules():
     assert fix("xã hội xoay vần") == "xã hội xoay vần"
 
 
+def test_resolution_tokens_not_read_as_minutes():
+    fix = tts.apply_pronunciation_rules
+    assert fix("độ phân giải 1080p.") == "độ phân giải 1080 pi."
+    assert fix("720P và 1440p") == "720 pi và 1440 pi"
+    assert fix(fix("1080p")) == "1080 pi"
+    # Không đụng thời lượng, mã định danh, URL
+    assert fix("chờ 10p") == "chờ 10p"
+    assert fix("10 phút") == "10 phút"
+    assert fix("mã a1080p") == "mã a1080p"
+    assert fix("https://x.com/1080p/a") == "https://x.com/1080p/a"
+    assert fix("file-1080p.mp4") == "file-1080p.mp4"
+
+
+def test_prepare_tts_text_applies_resolution_rule():
+    assert "1080 pi" in tts.prepare_tts_text("Video 1080p rất nét")
+
+
 @needs_ffmpeg
 def test_write_mp3_chapters_round_trip(tmp_path):
     src = tmp_path / "in.wav"
