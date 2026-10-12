@@ -836,7 +836,7 @@ def _vi_decimal(num: str) -> str:
 # VieNeu hiểu hậu tố p sát số là "phút"; chỉ mở rộng token độ phân giải video.
 # Không thay mã định danh, đường dẫn, URL hay cách viết thời lượng 10p.
 _RESOLUTION_P_RE = re.compile(
-    r"(?<![\w./:\-])(?:240|360|480|540|576|720|1080|1440|2160|4320)[pP](?![\w/\-])"
+    r"(?<![\w./:\-=?&#])(?:240|360|480|540|576|720|1080|1440|2160|4320)[pP](?![\w/\-])"
 )
 
 

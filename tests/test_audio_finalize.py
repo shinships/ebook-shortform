@@ -218,3 +218,10 @@ def test_multivoice_reports_turn_starts(tmp_path, monkeypatch):
     # Mỗi lượt 0.5s audio; lượt 2 bắt đầu sau 0.5s + 0.2s lặng, chia tốc độ 2x
     assert abs(starts[1][1] - 0.35) < 1e-6
     assert starts == sorted(starts, key=lambda x: x[1])
+
+
+def test_resolution_rule_skips_url_query():
+    fix = tts.apply_pronunciation_rules
+    assert fix("https://x.com/watch?q=1080p") == "https://x.com/watch?q=1080p"
+    assert fix("clip?resolution=1080p&a=1") == "clip?resolution=1080p&a=1"
+    assert fix("page#1080p") == "page#1080p"
