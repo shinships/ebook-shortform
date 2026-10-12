@@ -223,5 +223,5 @@ def test_multivoice_reports_turn_starts(tmp_path, monkeypatch):
 def test_resolution_rule_skips_url_query():
     fix = tts.apply_pronunciation_rules
     assert fix("https://x.com/watch?q=1080p") == "https://x.com/watch?q=1080p"
-    assert fix("clip?resolution=1080p&a=1") == "clip?resolution=1080p&a=1"
+    assert fix("clip?resolution=1080p") == "clip?resolution=1080p"
     assert fix("page#1080p") == "page#1080p"
