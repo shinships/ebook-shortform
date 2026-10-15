@@ -281,6 +281,8 @@ Dịch vụ chạy ngầm 24/7 trên macOS biến Telegram (`@ebookshort_bot`) t
   - **Sách gốc** `.epub`/`.pdf`: `📘 Tóm tắt Shortform` · `🎧 Podcast nhanh ~10'` · `🎧 Podcast chuyên sâu ~25'` · `📖 Dịch toàn văn` · `➕ Tuỳ chọn khác` (Dịch + Tóm tắt, Đọc thử 1 chương). Podcast sách được dựng từ bản tóm tắt Shortform.
   - **Sách đã xử lý** (`_short`, `.vi`): podcast nhanh / chuyên sâu, `📘 Tóm tắt 1 trang`, `💬 Hỏi đáp` (mở ô nhập câu hỏi).
   - **Link YouTube**: `🎧 Nghe bản dịch đầy đủ` (đổi giọng theo người nói + phản biện cuối tập, có chapter), `🎧 Podcast tóm tắt`, `📖 Bản dịch chữ`, `📑 Chọn chương`.
+    - **Chọn nhiều chương bằng nút**: bấm `📑 Chọn chương` → bấm từng chương để chọn/bỏ chọn (✅ = đã chọn; có thể chọn chương rời rạc) → `↔️ Lấp đầy a-b` (chọn luôn các chương nằm giữa chương nhỏ nhất và lớn nhất đã chọn) · `♻️ Bỏ chọn` (xoá hết) → `✅ Xong (N chương)` → chọn định dạng. Danh sách hiện tối đa 18 chương; video dài hơn thì gõ chữ như bên dưới.
+    - **Chọn chương bằng cách gõ kèm link**: `ch8` (một chương) · `ch 9-11` hoặc `chương 9 đến 11` (dải) · `ch 9,10,11` hoặc `chương 2 + 5` (rời rạc) · `45:48-53:04` (cắt theo thời gian). Kèm từ khoá hành động (“tóm tắt”, “podcast”...) thì bot xếp hàng ngay, không hiện menu. Chương rời rạc được cắt thành các đoạn riêng. CLI tương đương: `scripts/make_yt_full_podcast.py --chapter "3-5"`.
   - **Link bài báo**: `🎧 Nghe toàn văn`, `🎧 Podcast tóm tắt`, `📖 Bản dịch chữ`.
   - Có thể gõ kèm caption / reply bằng chữ (“tóm tắt”, “dịch”, “podcast chuyên sâu”, “đọc thử”...) để bỏ qua menu.
 - 💬 **8 lệnh chính** (gõ `/` để hiện gợi ý):
