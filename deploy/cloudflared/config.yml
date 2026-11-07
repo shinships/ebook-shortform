@@ -22,8 +22,12 @@ credentials-file: /Users/mktmda/.cloudflared/64ce9904-8230-4947-8980-b3beb8e4565
 no-autoupdate: true
 
 ingress:
+  - hostname: kindle.homnayai.com
+    service: http://127.0.0.1:8787
+  - hostname: opds.homnayai.com
+    service: http://127.0.0.1:8088
   - hostname: podcast.homnayai.com
-    service: http://localhost:8000
+    service: http://127.0.0.1:8000
     originRequest:
       # File MP3 sách nói khá lớn, nới thời gian chờ để tránh đứt giữa chừng
       connectTimeout: 30s
