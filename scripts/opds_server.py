@@ -17,8 +17,18 @@ import xml.etree.ElementTree as ET
 
 # Default settings
 DEFAULT_PORT = 8088
-DEFAULT_HOST = "0.0.0.0"
-AUTH_TOKEN = "mit2026"
+DEFAULT_HOST = "127.0.0.1"
+
+def load_auth_token():
+    p = os.path.expanduser("~/.config/kindle-remote/token")
+    if os.path.exists(p):
+        try:
+            return open(p).read().strip()
+        except Exception:
+            pass
+    return "mit2026"
+
+AUTH_TOKEN = load_auth_token()
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_OUTPUT_DIR = os.path.join(PROJECT_DIR, "output")
 
