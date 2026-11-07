@@ -23,10 +23,12 @@ def load_auth_token():
     p = os.path.expanduser("~/.config/kindle-remote/token")
     if os.path.exists(p):
         try:
-            return open(p).read().strip()
+            tok = open(p).read().strip()
+            if tok:
+                return tok
         except Exception:
             pass
-    return "mit2026"
+    raise RuntimeError("Missing or empty auth token in ~/.config/kindle-remote/token")
 
 AUTH_TOKEN = load_auth_token()
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
