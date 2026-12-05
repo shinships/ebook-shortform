@@ -99,6 +99,7 @@ from ebook_translator.core.tts import (
     DEFAULT_FALLBACK_VOICE_VBEE,
 )
 from ebook_translator.job_store import (
+    exit_cleanly_on_signals,
     DeliveryState,
     InvalidJobStateError,
     JobNotFoundError,
@@ -5644,6 +5645,9 @@ class TelegramBookBot:
 
 
 def main():
+    # Nhận SIGTERM khi restart → thoát qua finally để nhả khóa instance ngay,
+    # bản mới không phải chờ hết lease 120 giây.
+    exit_cleanly_on_signals()
     bot = TelegramBookBot()
     bot.run()
 

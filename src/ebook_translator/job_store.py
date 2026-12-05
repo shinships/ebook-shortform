@@ -1271,6 +1271,22 @@ _CANCELLABLE_STATUSES = {
 }
 
 
+def exit_cleanly_on_signals(*signums: int) -> None:
+    """Biến SIGTERM/SIGHUP thành SystemExit để các khối finally kịp chạy.
+
+    Mặc định SIGTERM (launchd/kickstart dùng khi dừng dịch vụ) giết tiến trình
+    ngay, nên SQLiteResourceLock không được nhả và tiến trình thay thế phải chờ
+    hết lease. Chỉ gọi được từ main thread.
+    """
+    import signal
+
+    def _handler(signum: int, _frame: Any) -> None:
+        raise SystemExit(128 + signum)
+
+    for signum in signums or (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, _handler)
+
+
 class SQLiteResourceLock:
     """A lease-based named lock stored in SQLite.
 
@@ -1400,6 +1416,9 @@ class SQLiteResourceLock:
     def release(self) -> bool:
         if self._closed or not self._held:
             return False
+        if self._conn.in_transaction:
+            # Một tín hiệu dừng có thể cắt ngang refresh() giữa transaction.
+            self._conn.rollback()
         self._conn.execute("BEGIN IMMEDIATE")
         try:
             result = self._conn.execute(
