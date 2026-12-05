@@ -84,7 +84,11 @@ def _load_bot_module():
             generate_article_audio=lambda *args, **kwargs: None,
             translate_article=lambda *args, **kwargs: None,
         ),
-        "ebook_translator.core.llm": _stub_module("ebook_translator.core.llm", LLMClient=object),
+        "ebook_translator.core.llm": _stub_module(
+            "ebook_translator.core.llm",
+            LLMClient=object,
+            ANTIGRAVITY_DEFAULT_MODEL="gemini-4-neon-medium",
+        ),
         "ebook_translator.core.tags": _stub_module(
             "ebook_translator.core.tags",
             format_tags=lambda *args, **kwargs: "",

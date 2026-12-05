@@ -58,33 +58,14 @@ PODCASTS_DIR = PROJECT_DIR / "output" / "podcasts"
 PROCESSING_DIR = PROJECT_DIR / "processing"
 
 
-def _setup_aicoworker_env_if_available() -> None:
-    """Tự động lấy AICoworker proxy key từ Keychain nếu chưa được set trong env."""
-    if "AICOWORKER_LLM_API_KEY" not in os.environ:
-        try:
-            res = subprocess.run(
-                [
-                    "/usr/bin/security",
-                    "find-generic-password",
-                    "-a",
-                    "ebook-shortform",
-                    "-s",
-                    "aicoworker-llm-proxy",
-                    "-w",
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            key = res.stdout.strip()
-            if key:
-                os.environ["AICOWORKER_LLM_API_KEY"] = key
-                os.environ.setdefault("LLM_PROVIDER", "aicoworker")
-                os.environ.setdefault("LLM_MODEL", "gemini-3.8-flash-tiered")
-                os.environ.setdefault("AICOWORKER_LLM_BASE_URL", "http://127.0.0.1:23334/v1")
-                print("🔑 [LLM] Đã kích hoạt AICoworker proxy từ Keychain.")
-        except Exception:
-            pass
+def _setup_antigravity_env_if_available() -> None:
+    """Thiết lập mặc định Antigravity CLI (`agy`) nếu chưa đặt LLM_PROVIDER."""
+    os.environ.setdefault("LLM_PROVIDER", "antigravity")
+    os.environ.setdefault("LLM_MODEL", "gemini-4-neon-medium")
+
+
+# Giữ alias tương thích ngược nếu script ngoài import tên hàm cũ
+_setup_aicoworker_env_if_available = _setup_antigravity_env_if_available
 
 
 def _checkpoint_matches(path: Path, plan) -> bool:
@@ -169,7 +150,7 @@ def run_full_podcast(
     engine: str = "vieneu",
     speed: float = 1.15,
     bitrate_kbps: int | None = None,
-    model: str = "gemini-3.8-flash-tiered",
+    model: str = "gemini-4-neon-medium",
     add_critique: bool = True,
     send_telegram: bool = True,
     cached_turns_file: str | None = None,
@@ -179,7 +160,7 @@ def run_full_podcast(
     PODCASTS_DIR.mkdir(parents=True, exist_ok=True)
     PROCESSING_DIR.mkdir(parents=True, exist_ok=True)
 
-    _setup_aicoworker_env_if_available()
+    _setup_antigravity_env_if_available()
     env = load_env(ENV_PATH)
     llm = LLMClient(model=model)
 
@@ -451,7 +432,7 @@ def main():
     parser.add_argument("--engine", default="vieneu", choices=["vieneu", "zerotts", "vbee"], help="TTS Engine")
     parser.add_argument("--speed", type=float, default=1.15, help="Tốc độ đọc (Mặc định: 1.15x)")
     parser.add_argument("--bitrate", type=int, default=None, help="Bitrate kbps (Mặc định: PODCAST_BITRATE hoặc 96, mono)")
-    parser.add_argument("--model", default="gemini-3.8-flash-tiered", help="Model LLM dịch và biên soạn")
+    parser.add_argument("--model", default="gemini-4-neon-medium", help="Model LLM dịch và biên soạn")
     parser.add_argument("--no-critique", action="store_true", help="Không thêm chương phản biện cuối tập")
     parser.add_argument("--no-telegram", action="store_true", help="Không gửi Telegram")
     parser.add_argument("--cached-turns", help="Đường dẫn file JSON lượt dịch có sẵn")

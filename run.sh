@@ -116,7 +116,9 @@ case "$CMD" in
         echo "  🔍 Trạng thái hệ thống ebook-shortform (Cá nhân)"
         echo "════════════════════════════════════════════════════════════════════"
         echo "• Môi trường Python: $VENV_BIN"
-        if [[ -n "${GEMINI_API_KEY:-}" ]]; then
+        if command -v agy >/dev/null 2>&1 || [[ -x "$HOME/.local/bin/agy" ]]; then
+            echo "• Antigravity CLI:    ✅ Sẵn sàng (mặc định: ${LLM_MODEL:-gemini-4-neon-medium})"
+        elif [[ -n "${GEMINI_API_KEY:-}" ]]; then
             echo "• Gemini API Key:     ✅ Đã cấu hình (${GEMINI_API_KEY:0:6}...)"
         elif [[ -n "${GOOGLE_API_KEY:-}" ]]; then
             echo "• Google API Key:     ✅ Đã cấu hình (${GOOGLE_API_KEY:0:6}...)"
@@ -127,7 +129,7 @@ case "$CMD" in
         elif [[ -n "${GOOGLE_CLOUD_PROJECT:-}" ]]; then
             echo "• Vertex AI GCP:      ✅ $GOOGLE_CLOUD_PROJECT"
         else
-            echo "• LLM API Key:        ⚠️ Chưa cấu hình trong .env (cần GEMINI_API_KEY)"
+            echo "• LLM API Key:        ⚠️ Chưa cấu hình Antigravity CLI (agy) hoặc GEMINI_API_KEY trong .env"
         fi
 
         echo ""

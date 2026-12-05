@@ -1,6 +1,7 @@
 import contextlib
 import importlib.util
 import io
+import json
 import os
 import sys
 import types
@@ -267,6 +268,132 @@ class TruncationTests(unittest.TestCase):
         resp.candidates[0].finish_reason = types.SimpleNamespace(name="STOP")
         self.assertFalse(llm._gemini_truncated(resp))
         self.assertFalse(llm._gemini_truncated(types.SimpleNamespace(candidates=None)))
+
+
+class AntigravityCLITests(unittest.TestCase):
+    def _agy_success(self, response_text: str, input_tokens: int = 12, output_tokens: int = 5):
+        payload = {
+            "conversation_id": "conv-1",
+            "status": "SUCCESS",
+            "response": response_text,
+            "duration_seconds": 1.2,
+            "num_turns": 1,
+            "usage": {
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "thinking_tokens": 0,
+                "total_tokens": input_tokens + output_tokens,
+            },
+        }
+        return types.SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
+
+    def test_defaults_to_antigravity_and_gemini_4_neon_medium(self):
+        with patch.dict(os.environ, {}, clear=True):
+            with patch.object(llm, "_resolve_agy_binary", return_value="/mock/bin/agy"):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    client = llm.LLMClient()
+        self.assertEqual(client.provider, "antigravity")
+        self.assertEqual(client.model, "gemini-4-neon-medium")
+        self.assertEqual(
+            client._antigravity_fallback_models,
+            ("gemini-4-carbon-medium", "gemini-4-hydrogen-medium"),
+        )
+
+    def test_upgrades_legacy_gemini_models_and_preserves_gemini_4_variants(self):
+        with patch.dict(os.environ, {}, clear=True):
+            with patch.object(llm, "_resolve_agy_binary", return_value="/mock/bin/agy"):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    c_old_1 = llm.LLMClient(model="gemini-3.7-flash")
+                    c_old_2 = llm.LLMClient(model="gemini-3.8-flash-tiered")
+                    c_v4 = llm.LLMClient(model="gemini-4-carbon-high")
+        self.assertEqual(c_old_1.model, "gemini-4-neon-medium")
+        self.assertEqual(c_old_2.model, "gemini-4-neon-medium")
+        self.assertEqual(c_v4.model, "gemini-4-carbon-high")
+
+    def test_complete_parses_json_envelope_usage_and_strips_fences(self):
+        captured = {}
+
+        def fake_run(cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured["input"] = kwargs.get("input")
+            return self._agy_success('```json\n{"ok": true}\n```', input_tokens=40, output_tokens=9)
+
+        with patch.dict(os.environ, {}, clear=True):
+            with patch.object(llm, "_resolve_agy_binary", return_value="/mock/bin/agy"):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    client = llm.LLMClient()
+                with patch.object(llm.subprocess, "run", side_effect=fake_run):
+                    out = client.complete(
+                        "Be concise",
+                        [{"role": "user", "content": "Say ok"}],
+                        json_mode=True,
+                    )
+        self.assertEqual(out, '{"ok": true}')
+        self.assertEqual(client.input_tokens, 40)
+        self.assertEqual(client.output_tokens, 9)
+        self.assertEqual(client.total_tokens, 49)
+        self.assertIn("gemini-4-neon-medium", captured["cmd"])
+
+    def test_rotates_to_fallback_model_on_transient_failure(self):
+        seen_models = []
+
+        def fake_run(cmd, **kwargs):
+            model = cmd[cmd.index("--model") + 1]
+            seen_models.append(model)
+            if model == "gemini-4-neon-medium":
+                return types.SimpleNamespace(
+                    returncode=1,
+                    stdout=json.dumps({"status": "ERROR", "error": "rate limit 429"}),
+                    stderr="",
+                )
+            return self._agy_success("fallback ok")
+
+        with patch.dict(os.environ, {}, clear=True):
+            with patch.object(llm, "_resolve_agy_binary", return_value="/mock/bin/agy"):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    client = llm.LLMClient()
+                with patch.object(llm, "ANTIGRAVITY_MAX_RETRIES", 1), \
+                        patch.object(llm.time, "sleep"), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    with patch.object(llm.subprocess, "run", side_effect=fake_run):
+                        out = client.complete("sys", [{"role": "user", "content": "hi"}])
+        self.assertEqual(out, "fallback ok")
+        self.assertEqual(seen_models, ["gemini-4-neon-medium", "gemini-4-carbon-medium"])
+
+    def test_image_attachment_writes_file_and_enables_view_file_permission(self):
+        captured = {}
+
+        def fake_run(cmd, **kwargs):
+            cwd = Path(kwargs["cwd"])
+            captured["files"] = [p.name for p in cwd.iterdir()]
+            captured["settings"] = json.loads(cmd[cmd.index("--settings") + 1])
+            captured["input"] = kwargs["input"]
+            return self._agy_success("COVER")
+
+        with patch.dict(os.environ, {}, clear=True):
+            with patch.object(llm, "_resolve_agy_binary", return_value="/mock/bin/agy"):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    client = llm.LLMClient()
+                with patch.object(llm.subprocess, "run", side_effect=fake_run):
+                    out = client.complete(
+                        "Classify",
+                        [
+                            {
+                                "role": "user",
+                                "content": [
+                                    {
+                                        "type": "image",
+                                        "source": {"media_type": "image/png", "data": "AQI="},
+                                    },
+                                    {"type": "text", "text": "Is this a cover?"},
+                                ],
+                            }
+                        ],
+                    )
+        self.assertEqual(out, "COVER")
+        self.assertEqual(captured["files"], ["attachment_1.png"])
+        self.assertEqual(captured["settings"]["toolPermission"], "request-review")
+        self.assertIn("attachment_1.png", captured["input"])
 
 
 if __name__ == "__main__":

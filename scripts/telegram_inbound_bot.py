@@ -47,7 +47,7 @@ from ebook_translator.core.article import (
     generate_article_audio,
     translate_article,
 )
-from ebook_translator.core.llm import LLMClient
+from ebook_translator.core.llm import ANTIGRAVITY_DEFAULT_MODEL, LLMClient
 from ebook_translator.core.tags import format_tags, generate_topic_tags
 from ebook_translator.core.sponsorblock import ALL_CATEGORIES, CATEGORY_LABELS_VI, DEFAULT_CATEGORIES
 from ebook_translator.core.youtube import (
@@ -401,7 +401,7 @@ class TelegramBookBot:
         def_voice = DEFAULT_FALLBACK_VOICE_ZEROTTS if def_engine == "zerotts" else DEFAULT_FALLBACK_VOICE_VIENEU
         default = {
             "default_mode": "ask",  # "ask", "summarize", "translate", "both"
-            "model": "gemini-3.7-flash",  # "gemini-3.7-flash", "gemini-2.5-pro"
+            "model": ANTIGRAVITY_DEFAULT_MODEL,  # "gemini-4-neon-medium", "gemini-4-carbon-medium"
             "engine": def_engine,  # "zerotts" (CPU 48kHz), "vieneu", "vbee"
             "voice": def_voice,  # Giọng đọc mặc định (maichi cho ZeroTTS, Xuân Vĩnh cho VieNeu)
             "podcast_speed": 1.15,  # Tốc độ đọc mặc định 1.15x (cho phép 1.1x, 1.15x, 1.2x)
@@ -424,6 +424,8 @@ class TelegramBookBot:
                     default.update(data)
             except Exception:
                 pass
+        if not default.get("model") or str(default.get("model", "")).startswith(("gemini-2.", "gemini-3.")):
+            default["model"] = ANTIGRAVITY_DEFAULT_MODEL
         return default
 
     def _save_settings(self) -> None:
@@ -2903,7 +2905,7 @@ class TelegramBookBot:
                 counts.get(status, 0)
                 for status in (JobStatus.QUEUED, JobStatus.RETRY)
             )
-            active_model = self.settings.get("model", "gemini-3.7-flash")
+            active_model = self.settings.get("model", ANTIGRAVITY_DEFAULT_MODEL)
             active_mode = self.settings.get("default_mode", "ask")
             curr_engine = self.settings.get("engine", "zerotts")
             voice_code = self.settings.get("voice")
@@ -3338,7 +3340,7 @@ class TelegramBookBot:
             # Gọi Gemini trả lời
             try:
                 from ebook_translator.core.llm import LLMClient
-                active_model = self.settings.get("model", "gemini-3.7-flash")
+                active_model = self.settings.get("model", ANTIGRAVITY_DEFAULT_MODEL)
                 llm = LLMClient(model=active_model)
                 system_prompt = (
                     "Bạn là chuyên gia phân tích tri thức và phản biện sách theo phong cách Shortform. "
@@ -3839,7 +3841,7 @@ class TelegramBookBot:
                 return
 
         stem = Path(file_name).stem
-        active_model = self.settings.get("model", "gemini-3.7-flash")
+        active_model = self.settings.get("model", ANTIGRAVITY_DEFAULT_MODEL)
 
         # ── TRƯỜNG HỢP A: TÓM TẮT SHORTFORM (HOẶC CẢ TÓM TẮT & LÀM PODCAST) ──
         # sum_and_pod_quick/deep là job của nút "Tóm tắt + Podcast": trước đây
@@ -4556,7 +4558,7 @@ class TelegramBookBot:
         chat_id = job["chat_id"]
         thread_id = job.get("thread_id")
         msg_id = job.get("msg_id")
-        active_model = self.settings.get("model", "gemini-3.7-flash")
+        active_model = self.settings.get("model", ANTIGRAVITY_DEFAULT_MODEL)
         engine_code = self.settings.get("engine", "zerotts")
         host_voice = resolve_voice_code(self.settings.get("voice"), engine=engine_code)
         host_reader = get_reader_name(host_voice, engine=engine_code)
@@ -4793,7 +4795,7 @@ class TelegramBookBot:
                 engine=engine_code,
                 speed=speed,
                 bitrate_kbps=cast["bitrate_kbps"],
-                llm=LLMClient(model=self.settings.get("model", "gemini-3.7-flash")),
+                llm=LLMClient(model=self.settings.get("model", ANTIGRAVITY_DEFAULT_MODEL)),
                 turn_times=cast.get("turn_times") or None,
                 video_chapters=cast.get("video_chapters") or None,
                 chapter_marks=chapter_marks,
@@ -4923,7 +4925,7 @@ class TelegramBookBot:
         thread_id = job.get("thread_id")
         msg_id = job.get("msg_id")
         sender_name = job.get("sender_name", "Bạn đọc")
-        active_model = self.settings.get("model", "gemini-3.7-flash")
+        active_model = self.settings.get("model", ANTIGRAVITY_DEFAULT_MODEL)
 
         needs_audio = "audio" in job_type or "podcast_deep" in job_type
         is_summary = "summarize" in job_type

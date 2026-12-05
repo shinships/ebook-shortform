@@ -115,8 +115,9 @@ dụng không lấy cấu hình proxy từ `.env`.
 
 | Backend | Biến môi trường / Cấu hình | Model mặc định | Ghi chú |
 |---|---|---|---|
-| **Google AI Studio** *(chính)* | `GEMINI_API_KEY` | `gemini-3.7-flash` | Đơn giản, tốc độ cao tại [aistudio.google.com](https://aistudio.google.com/apikey). |
-| **Google Cloud Vertex AI** *(backup)* | `GOOGLE_CLOUD_PROJECT` | `gemini-3.6-flash` | Cho enterprise/GCP. Cần `gcloud auth application-default login`. Region mặc định `global`. |
+| **Antigravity CLI (`agy`)** *(mặc định)* | Đã cài & đăng nhập `agy` (hoặc `LLM_PROVIDER=antigravity`) | `gemini-4-neon-medium` | Dùng trực tiếp phiên đăng nhập Antigravity trên máy; fallback tự động `gemini-4-carbon-medium`, `gemini-4-hydrogen-medium`. |
+| **Google AI Studio** *(dự phòng)* | `LLM_PROVIDER=gemini`, `GEMINI_API_KEY` | `gemini-3.7-flash` | Đơn giản, tốc độ cao tại [aistudio.google.com](https://aistudio.google.com/apikey). |
+| **Google Cloud Vertex AI** *(backup)* | `LLM_PROVIDER=vertex`, `GOOGLE_CLOUD_PROJECT` | `gemini-3.6-flash` | Cho enterprise/GCP. Cần `gcloud auth application-default login`. Region mặc định `global`. |
 | **AICoworker proxy** *(tường minh)* | `LLM_PROVIDER=aicoworker`, `AICOWORKER_LLM_API_KEY` | `LLM_MODEL` | Endpoint mặc định `http://127.0.0.1:23334/v1`; có thể đặt `AICOWORKER_LLM_BASE_URL` và fallback models. |
 
 Khi dùng AICoworker, Gateway phải đang chạy và mở LLM Proxy trên máy local.
@@ -189,7 +190,7 @@ ebook-translate sach.pdf --max-chapters 2
 
 Các cờ tùy chọn phổ biến:
 - `-o output.epub`: Chỉ định đường dẫn file đầu ra.
-- `--model <id>`: Chỉ định model LLM (ví dụ: `gemini-2.5-pro`, `claude-opus-4-20250514`).
+- `--model <id>`: Chỉ định model LLM (ví dụ: `gemini-4-neon-medium`, `gemini-4-carbon-high`, `deepseek-chat`).
 - `--glossary file.json`: Sử dụng bảng thuật ngữ có sẵn thay vì để LLM tự trích xuất.
 - `--cover bia.jpg`: Chỉ định ảnh bìa riêng.
 - `--keep-workdir`: Giữ lại thư mục cache tạm `*.workdir` sau khi xuất bản.
@@ -251,7 +252,7 @@ Script Bash tự động hóa hoàn toàn quy trình xử lý hàng loạt sách
    ```
 3. Các cờ bổ sung:
    ```bash
-   ./auto-pipeline.sh --model gemini-2.5-pro    # Dùng Gemini Pro
+   ./auto-pipeline.sh --model gemini-4-carbon-high    # Dùng Gemini 4 Carbon (High)
    ./auto-pipeline.sh --dry-run                # Chỉ xem danh sách file cần xử lý
    ```
 4. Sau khi hoàn thành, file `.epub` tóm tắt sẽ nằm tại `output/`, bản gốc được chuyển sang `output/originals/`, nhật ký ghi lại ở `logs/YYYY-MM-DD.md`, và file tự động được gửi tới Telegram Topic nếu cấu hình `.env`.

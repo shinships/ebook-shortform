@@ -12,7 +12,7 @@ SETTINGS = {
     "engine": "zerotts",
     "voice": "maichi",
     "podcast_speed": 1.15,
-    "model": "gemini-3.7-flash",
+    "model": "gemini-4-neon-medium",
     "default_mode": "ask",
 }
 VOICES = {
@@ -31,7 +31,7 @@ def _all_keyboards():
     yield menus.voice_menu("zerotts", "maichi", VOICES)[1]
     yield menus.engine_menu("zerotts")[1]
     yield menus.speed_menu(1.15)[1]
-    yield menus.model_menu("gemini-3.7-flash")[1]
+    yield menus.model_menu("gemini-4-neon-medium")[1]
     yield menus.mode_menu("ask")[1]
     yield menus.book_menu(tok)
     yield menus.book_more_menu(tok)
@@ -154,3 +154,10 @@ def test_classify_file():
     assert menus.classify_file("Book_short.epub") == (False, True)
     assert menus.classify_file("Book.vi.epub") == (False, True)
     assert menus.classify_file("Book.pdf") == (False, False)
+
+
+def test_default_model_is_gemini_4_neon_medium():
+    assert menus.MODEL_CHOICES[0][0] == "gemini-4-neon-medium"
+    codes = [code for code, _ in menus.MODEL_CHOICES]
+    assert "gemini-4-carbon-medium" in codes
+    assert "gemini-4-hydrogen-medium" in codes

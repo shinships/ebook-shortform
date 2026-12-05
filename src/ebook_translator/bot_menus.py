@@ -38,9 +38,11 @@ ENGINE_NOTES = {
 SPEED_CHOICES = (1.1, 1.15, 1.2)
 
 MODEL_CHOICES: list[tuple[str, str]] = [
-    ("gemini-3.7-flash", "Gemini 3.7 Flash"),
-    ("gemini-3.8-flash", "Gemini 3.8 Flash"),
-    ("deepseek-v4-pro", "DeepSeek V4 Pro"),
+    ("gemini-4-neon-medium", "Gemini 4 Neon (Medium)"),
+    ("gemini-4-neon-high", "Gemini 4 Neon (High)"),
+    ("gemini-4-carbon-medium", "Gemini 4 Carbon (Medium)"),
+    ("gemini-4-carbon-high", "Gemini 4 Carbon (High)"),
+    ("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen (Medium)"),
     ("deepseek-chat", "DeepSeek V3"),
     ("deepseek-reasoner", "DeepSeek R1"),
 ]

@@ -11,6 +11,7 @@ from ebook_translator.core.cache import TranslationCache
 from ebook_translator.core.cover import resolve_cover
 from ebook_translator.core.glossary import Glossary, build_glossary
 from ebook_translator.core.llm import (
+    ANTIGRAVITY_DEFAULT_MODEL,
     DEFAULT_REGION,
     GOOGLE_AI_DEFAULT_MODEL,
     VERTEX_DEFAULT_MODEL,
@@ -30,6 +31,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("-o", "--output", help="File EPUB đầu ra (mặc định: <input>.vi.epub)")
     parser.add_argument("--model", help=(
         f"Model LLM (mặc định tự chọn theo backend: "
+        f"Antigravity={ANTIGRAVITY_DEFAULT_MODEL}, "
         f"Gemini AI Studio={GOOGLE_AI_DEFAULT_MODEL}, "
         f"Vertex AI={VERTEX_DEFAULT_MODEL})"
     ))

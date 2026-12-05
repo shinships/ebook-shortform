@@ -133,7 +133,7 @@ def main():
     parser.add_argument("--engine", choices=["zerotts", "vieneu", "vbee"], default=None, help="TTS Engine (zerotts, vieneu, vbee)")
     parser.add_argument("--voice", default=None, help="Giọng đọc AI (maichi, giahuy, Minh Quân, Thái Sơn...)")
     parser.add_argument("--speed", type=float, default=1.15, help="Tốc độ đọc Audio (Mặc định: 1.15x)")
-    parser.add_argument("--model", default=None, help="Mô hình LLM dịch bài (Mặc định: gemini-3.7-flash)")
+    parser.add_argument("--model", default=None, help="Mô hình LLM dịch bài (Mặc định: gemini-4-neon-medium)")
     parser.add_argument("--telegram", action="store_true", help="Tự động gửi bản dịch và Audio sang Telegram")
     parser.add_argument("--start", default=None, help="Mốc thời gian bắt đầu (ví dụ: 45:48, 01:15:30, 2748)")
     parser.add_argument("--end", default=None, help="Mốc thời gian kết thúc (ví dụ: 53:04, 01:25:00)")

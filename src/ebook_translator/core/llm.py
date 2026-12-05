@@ -14,10 +14,14 @@ Các backend dùng chung interface complete(system, messages, max_tokens).
 from __future__ import annotations
 
 import base64
+import json
 import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import time
 
 import httpx
@@ -72,6 +76,17 @@ def _load_env_file(override: bool = True) -> None:
             break
 
 # --- Model mac dinh theo tung backend ---
+ANTIGRAVITY_DEFAULT_MODEL = "gemini-4-neon-medium"
+ANTIGRAVITY_FALLBACK_MODELS: list[str] = [
+    "gemini-4-carbon-medium",
+    "gemini-4-hydrogen-medium",
+]
+ANTIGRAVITY_PROVIDER_ALIASES = frozenset(
+    {"antigravity", "agy", "antigravity-cli", "antigravity_cli", "google-antigravity"}
+)
+ANTIGRAVITY_MAX_RETRIES = 3
+ANTIGRAVITY_DEFAULT_TIMEOUT = 900
+
 VERTEX_DEFAULT_MODEL = "gemini-3.6-flash"
 GOOGLE_AI_DEFAULT_MODEL = "gemini-3.7-flash"
 GOOGLE_AI_FALLBACK_MODELS: list[str] = ["gemini-3.6-flash", "gemini-3.8-flash", "gemini-3.5-flash"]
@@ -81,9 +96,50 @@ AICOWORKER_PROVIDER_ALIASES = frozenset(
 )
 
 
+def _is_antigravity_provider(value: str | None) -> bool:
+    normalized = (value or "").strip().lower().replace("_", "-")
+    return normalized in ANTIGRAVITY_PROVIDER_ALIASES
+
+
 def _is_aicoworker_provider(value: str | None) -> bool:
     normalized = (value or "").strip().lower().replace("_", "-")
     return normalized in AICOWORKER_PROVIDER_ALIASES
+
+
+def _resolve_agy_binary() -> str | None:
+    """Tìm binary Antigravity CLI (`agy`) trong PATH hoặc vị trí cài đặt chuẩn."""
+    configured = (os.environ.get("ANTIGRAVITY_CLI_BIN") or "").strip()
+    if configured:
+        candidate = Path(configured).expanduser()
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+        found = shutil.which(configured)
+        if found:
+            return found
+        raise SystemExit(
+            f"Không tìm thấy Antigravity CLI tại ANTIGRAVITY_CLI_BIN={configured!r}"
+        )
+
+    found = shutil.which("agy")
+    if found:
+        return found
+
+    for candidate in (
+        Path.home() / ".local" / "bin" / "agy",
+        Path("/opt/homebrew/bin/agy"),
+        Path("/usr/local/bin/agy"),
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def _normalize_antigravity_model(model: str | None) -> str:
+    """Chuẩn hoá model cho Antigravity CLI, tự nâng cấp mã Gemini 2/3 cũ lên Gemini 4."""
+    raw = (model or "").strip()
+    if not raw or raw.startswith(("gemini-2.", "gemini-3.")):
+        return ANTIGRAVITY_DEFAULT_MODEL
+    return raw
 
 
 # AICoworker is deliberately environment-only. Existing backends retain
@@ -93,7 +149,7 @@ if not _is_aicoworker_provider(os.environ.get("LLM_PROVIDER")):
 
 
 # Aliases giu tuong thich nguoc (import tu ngoai)
-DEFAULT_MODEL = VERTEX_DEFAULT_MODEL
+DEFAULT_MODEL = ANTIGRAVITY_DEFAULT_MODEL
 DEFAULT_REGION = "global"  # gemini-3.x-flash chi co o region "global"
 MAX_RETRIES = 10
 
@@ -118,14 +174,32 @@ class LLMClient:
         project_id: str | None = None,
         region: str | None = None,
     ):
-        model_str = model or os.environ.get("LLM_MODEL") or ""
+        provider_env = (os.environ.get("LLM_PROVIDER") or "").strip()
+        provider_norm = provider_env.lower().replace("_", "-")
+        model_str = (model or os.environ.get("LLM_MODEL") or "").strip()
 
-        if _is_aicoworker_provider(os.environ.get("LLM_PROVIDER")):
+        if _is_aicoworker_provider(provider_env):
             self.provider = "aicoworker"
             self._init_aicoworker(model_str)
-        elif model_str.startswith("deepseek") or model_str.startswith("gpt") or model_str.startswith("o1") or model_str.startswith("o3"):
+        elif provider_norm in ("openai", "deepseek") or model_str.startswith(
+            ("deepseek", "gpt", "o1", "o3", "o4")
+        ):
             self.provider = "openai"
             self._init_openai(model_str)
+        elif _is_antigravity_provider(provider_env):
+            self.provider = "antigravity"
+            self._init_antigravity(model_str)
+        elif provider_norm in ("gemini", "google", "google-ai", "vertex", "vertexai"):
+            self.provider = "gemini"
+            if provider_norm not in ("vertex", "vertexai") and (
+                os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+            ):
+                self._init_google_ai(model)
+            else:
+                self._init_vertex(model, project_id, region)
+        elif project_id is None and _resolve_agy_binary() is not None:
+            self.provider = "antigravity"
+            self._init_antigravity(model_str)
         else:
             self.provider = "gemini"
             if os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"):
@@ -141,6 +215,33 @@ class LLMClient:
         self.last_truncated = False
 
     # ---- init helpers ----
+
+    def _init_antigravity(self, model: str | None) -> None:
+        """Khởi tạo backend Antigravity CLI (`agy` headless)."""
+        agy_bin = _resolve_agy_binary()
+        if not agy_bin:
+            raise SystemExit(
+                "Không tìm thấy Antigravity CLI (agy). "
+                "Cài đặt `agy` hoặc đặt biến môi trường ANTIGRAVITY_CLI_BIN."
+            )
+        self._agy_bin = agy_bin
+        self.model = _normalize_antigravity_model(model)
+        fallback_raw = os.environ.get("ANTIGRAVITY_FALLBACK_MODELS")
+        if fallback_raw is not None:
+            fallbacks = _parse_fallback_models(fallback_raw, self.model)
+        else:
+            fallbacks = [m for m in ANTIGRAVITY_FALLBACK_MODELS if m != self.model]
+        self._antigravity_fallback_models = tuple(fallbacks)
+        self._fallback_models = tuple(fallbacks)
+        try:
+            self._agy_timeout = max(30, int(os.environ.get("ANTIGRAVITY_CLI_TIMEOUT") or ANTIGRAVITY_DEFAULT_TIMEOUT))
+        except ValueError:
+            self._agy_timeout = ANTIGRAVITY_DEFAULT_TIMEOUT
+        print(
+            f"  Backend: Antigravity CLI — model {self.model} "
+            f"(fallback {len(self._antigravity_fallback_models)})",
+            file=sys.stderr,
+        )
 
 
     def _init_google_ai(self, model: str | None) -> None:
@@ -288,11 +389,155 @@ class LLMClient:
         temperature: float | None,
     ) -> str:
         self.last_truncated = False
+        if self.provider == "antigravity":
+            return self._complete_antigravity(system, messages, max_tokens, json_mode, temperature)
         if self.provider == "aicoworker":
             return self._complete_aicoworker(system, messages, max_tokens, json_mode, temperature)
         if self.provider == "openai":
             return self._complete_openai(system, messages, max_tokens, json_mode, temperature)
         return self._complete_gemini(system, messages, max_tokens, json_mode, temperature)
+
+    def _complete_antigravity(
+        self,
+        system: str,
+        messages: list[dict],
+        max_tokens: int,
+        json_mode: bool = False,
+        temperature: float | None = None,
+    ) -> str:
+        """Gọi Antigravity CLI (`agy`) ở chế độ headless, retry & fallback model Gemini 4."""
+        models = [self.model, *self._antigravity_fallback_models]
+        with tempfile.TemporaryDirectory(prefix="hearo_agy_") as tmpdir:
+            prompt_text, has_images = _build_antigravity_prompt(
+                system=system,
+                messages=messages,
+                json_mode=json_mode,
+                workdir=Path(tmpdir),
+            )
+            settings_json = json.dumps(
+                {
+                    "agentMode": "",
+                    "modelProvider": "",
+                    "toolPermission": "request-review" if has_images else "strict",
+                    "historySize": 0,
+                    "notifications": False,
+                    "showTips": False,
+                    "showFeedbackSurvey": False,
+                }
+            )
+            last_exc: Exception | None = None
+            for model_index, model in enumerate(models):
+                try:
+                    return self._complete_antigravity_model(
+                        model=model,
+                        prompt_text=prompt_text,
+                        settings_json=settings_json,
+                        cwd=tmpdir,
+                        json_mode=json_mode,
+                    )
+                except _AntigravityAuthError:
+                    raise
+                except Exception as exc:
+                    last_exc = exc
+                    if model_index >= len(models) - 1:
+                        raise
+                    next_model = models[model_index + 1]
+                    print(
+                        f"  [antigravity fallback] Model {model} tạm thời không khả dụng; "
+                        f"chuyển sang {next_model}",
+                        file=sys.stderr,
+                    )
+            if last_exc:
+                raise last_exc
+        raise RuntimeError("Antigravity CLI không còn model dự phòng")
+
+    def _complete_antigravity_model(
+        self,
+        *,
+        model: str,
+        prompt_text: str,
+        settings_json: str,
+        cwd: str,
+        json_mode: bool,
+    ) -> str:
+        cmd = [
+            self._agy_bin,
+            "--input-format",
+            "text",
+            "--output-format",
+            "json",
+            "--model",
+            model,
+            "--disable-slash-commands",
+            "--settings",
+            settings_json,
+        ]
+        delay = 5.0
+        for attempt in range(1, ANTIGRAVITY_MAX_RETRIES + 1):
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    input=prompt_text,
+                    cwd=cwd,
+                    capture_output=True,
+                    text=True,
+                    timeout=self._agy_timeout,
+                )
+            except subprocess.TimeoutExpired as exc:
+                if attempt == ANTIGRAVITY_MAX_RETRIES:
+                    raise RuntimeError(
+                        f"Antigravity CLI ({model}) timeout sau {self._agy_timeout}s"
+                    ) from exc
+                print(
+                    f"  [antigravity retry {attempt}/{ANTIGRAVITY_MAX_RETRIES}] "
+                    f"Timeout; chờ {delay:.0f}s...",
+                    file=sys.stderr,
+                )
+                time.sleep(delay)
+                delay = min(delay * 2, 30.0)
+                continue
+
+            payload = _parse_antigravity_json_output(proc.stdout)
+            status = str((payload or {}).get("status") or "").upper()
+            if proc.returncode == 0 and payload and status == "SUCCESS":
+                usage = payload.get("usage") or {}
+                self.input_tokens += int(usage.get("input_tokens") or 0)
+                self.output_tokens += int(usage.get("output_tokens") or 0)
+                text = str(payload.get("response") or "")
+                return _strip_json_fence(text) if json_mode else text
+
+            err_msg = (
+                str((payload or {}).get("error") or "").strip()
+                or proc.stderr.strip()
+                or proc.stdout.strip()
+                or f"agy exited with code {proc.returncode}"
+            )
+            err_lower = err_msg.lower()
+            if any(
+                tok in err_lower
+                for tok in ("authentication required", "not logged in", "unauthenticated", "login required")
+            ):
+                raise _AntigravityAuthError(
+                    f"Antigravity CLI chưa đăng nhập hoặc hết phiên: {err_msg}"
+                )
+            if any(
+                tok in err_lower
+                for tok in ("not recognized as a known model", "invalid model selection")
+            ):
+                raise RuntimeError(f"Antigravity model không hợp lệ ({model}): {err_msg}")
+
+            if attempt == ANTIGRAVITY_MAX_RETRIES:
+                raise RuntimeError(f"Antigravity CLI lỗi ({model}): {err_msg}")
+
+            print(
+                f"  [antigravity retry {attempt}/{ANTIGRAVITY_MAX_RETRIES}] "
+                f"{err_msg[:160]}; chờ {delay:.0f}s...",
+                file=sys.stderr,
+            )
+            time.sleep(delay)
+            delay = min(delay * 2, 30.0)
+
+        raise RuntimeError("Đã vượt quá số lần thử lại của Antigravity CLI")
 
     def _complete_openai(
         self,
@@ -325,7 +570,10 @@ class LLMClient:
                 resp = self.client.chat.completions.create(**kwargs)
                 self._record_openai_usage(resp)
                 self.last_truncated = _openai_truncated(resp)
-                return resp.choices[0].message.content or ""
+                choices = getattr(resp, "choices", None) or []
+                if not choices:
+                    raise RuntimeError("Phản hồi OpenAI không có choices")
+                return choices[0].message.content or ""
             except (openai.RateLimitError, openai.APIError) as exc:
                 last_exc = exc
                 if attempt == MAX_RETRIES:
@@ -407,7 +655,10 @@ class LLMClient:
                 resp = self.client.chat.completions.create(**request_kwargs)
                 self._record_openai_usage(resp)
                 self.last_truncated = _openai_truncated(resp)
-                return resp.choices[0].message.content or ""
+                choices = getattr(resp, "choices", None) or []
+                if not choices:
+                    raise RuntimeError("Phản hồi AICoworker không có choices")
+                return choices[0].message.content or ""
             except openai.APIError as exc:
                 if not _is_retryable_aicoworker_error(exc, openai):
                     raise
@@ -573,6 +824,114 @@ class LLMClient:
 
 class LLMTruncatedError(RuntimeError):
     """Output bi cat vi cham max_tokens ngay ca sau khi tang han muc."""
+
+
+class _AntigravityAuthError(RuntimeError):
+    """Lỗi xác thực Antigravity CLI không thể retry/fallback."""
+
+
+_IMAGE_EXT_BY_MIME = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+}
+
+
+def _build_antigravity_prompt(
+    *,
+    system: str,
+    messages: list[dict],
+    json_mode: bool,
+    workdir: Path,
+) -> tuple[str, bool]:
+    """Đóng gói system + messages (kèm ảnh đính kèm nếu có) thành prompt cho `agy`."""
+    has_images = False
+    img_counter = 0
+    rendered_turns: list[tuple[str, str]] = []
+
+    for msg in messages:
+        role = "User" if msg.get("role") == "user" else "Assistant"
+        content = msg.get("content", "")
+        if isinstance(content, list):
+            parts: list[str] = []
+            for block in content:
+                btype = block.get("type")
+                if btype == "text":
+                    parts.append(str(block.get("text") or ""))
+                elif btype == "image":
+                    src = block.get("source") or {}
+                    media_type = str(src.get("media_type") or "image/png").lower()
+                    ext = _IMAGE_EXT_BY_MIME.get(media_type, ".png")
+                    img_counter += 1
+                    img_name = f"attachment_{img_counter}{ext}"
+                    (workdir / img_name).write_bytes(
+                        base64.standard_b64decode(src["data"])
+                    )
+                    has_images = True
+                    parts.append(
+                        f"[Attached image file in current directory: {img_name} — inspect it with view_file]"
+                    )
+            text_body = "\n".join(p for p in parts if p)
+        else:
+            text_body = str(content or "")
+        rendered_turns.append((role, text_body))
+
+    header_lines = [
+        (
+            "Use ONLY view_file to inspect the attached image file(s) in the current directory; "
+            "do NOT call any other tools, slash commands, or subagents, and reply directly."
+            if has_images
+            else "Do NOT call any tools, slash commands, or subagents. Reply directly using only the provided text."
+        )
+    ]
+    if json_mode:
+        header_lines.append(
+            "IMPORTANT: Output ONLY valid raw JSON without markdown code fences (no ```json or ```) and without extra commentary."
+        )
+
+    sections = ["\n".join(header_lines)]
+    if (system or "").strip():
+        sections.append(f"<system_instructions>\n{system.strip()}\n</system_instructions>")
+
+    if len(rendered_turns) == 1 and rendered_turns[0][0] == "User":
+        sections.append(rendered_turns[0][1])
+    else:
+        conv_lines = [f"[{role}]\n{body}" for role, body in rendered_turns]
+        sections.append("\n\n".join(conv_lines))
+
+    return "\n\n".join(sections), has_images
+
+
+def _parse_antigravity_json_output(stdout: str) -> dict | None:
+    raw = (stdout or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else None
+    except ValueError:
+        pass
+    for line in reversed(raw.splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            parsed = json.loads(line)
+            if isinstance(parsed, dict):
+                return parsed
+        except ValueError:
+            continue
+    return None
+
+
+def _strip_json_fence(text: str) -> str:
+    cleaned = (text or "").strip()
+    match = re.match(r"^```(?:json)?\s*\n(.*?)\n```\s*$", cleaned, re.DOTALL | re.IGNORECASE)
+    if match:
+        return match.group(1).strip()
+    return cleaned
 
 
 # Tran tren khi tu dong tang max_tokens cho lan goi lai.

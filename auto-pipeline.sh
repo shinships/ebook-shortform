@@ -7,8 +7,8 @@
 # Scheduled Task của Antigravity Desktop.
 #
 # Cách dùng:
-#   ./auto-pipeline.sh                  # mặc định dùng gemini-2.5-flash
-#   ./auto-pipeline.sh --model gemini-2.5-pro
+#   ./auto-pipeline.sh                  # mặc định dùng gemini-4-neon-medium (Antigravity)
+#   ./auto-pipeline.sh --model gemini-4-carbon-medium
 #   ./auto-pipeline.sh --dry-run        # chỉ liệt kê, không xử lý
 # =============================================================================
 set -euo pipefail

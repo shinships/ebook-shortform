@@ -282,8 +282,7 @@ class BookRecommender:
         try:
             from ebook_translator.core.llm import LLMClient
 
-            # Ưu tiên gemini-3.5-flash hoặc gemini-3.7-flash
-            llm = LLMClient(model="gemini-3.5-flash")
+            llm = LLMClient()
         except Exception as e:
             print(f"[Recommender] Không thể khởi tạo LLMClient: {e}", file=sys.stderr)
             return None
@@ -366,7 +365,7 @@ Trả về JSON Array với định dạng cấu trúc chính xác sau cho từn
         """Sinh bản tóm tắt nhanh 1 trang (Instant Brief) theo phong cách Shortform."""
         try:
             from ebook_translator.core.llm import LLMClient
-            llm = LLMClient(model="gemini-3.5-flash")
+            llm = LLMClient()
 
             system_prompt = (
                 "Bạn là Chuyên gia Phân tích Tri thức Shortform. Hãy tạo một bản tóm tắt điều hành 1 trang "
