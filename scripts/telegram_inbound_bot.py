@@ -545,6 +545,8 @@ class TelegramBookBot:
         s = self.settings
         if screen == "main":
             return menus.main_menu(menus.status_line(s, self._current_reader_name()))
+        if screen == "help":
+            return menus.help_menu()
         if screen == "settings":
             enabled, _ = self._sponsor_opts()
             return menus.settings_menu(s, self._current_reader_name(), enabled)

@@ -144,8 +144,28 @@ def main_menu(status_line: str) -> tuple[str, Keyboard]:
         [btn("📚 Thư viện", "nav:library"), btn("🌟 Gợi ý sách", "nav:recommend")],
         [btn("🎧 Nghe trên Apple Podcasts", "nav:rss")],
         [btn("⚙️ Cài đặt", "nav:settings"), btn("🟢 Trạng thái", "nav:status")],
+        [btn("❓ Hướng dẫn", "nav:help")],
     ])
     return text, kb
+
+
+def help_menu() -> tuple[str, Keyboard]:
+    text = (
+        "❓ <b>Hướng dẫn nhanh</b>\n\n"
+        "📑 <b>Chọn nhiều chương (link YouTube có chapter)</b>\n"
+        "<i>Cách 1 — bấm nút:</i> gửi link ➜ bấm <b>Chọn chương</b> ➜ bấm từng chương để tick ✅ "
+        "(bấm lại để bỏ) ➜ <b>✅ Xong</b>.\n"
+        "• <b>↔️ Lấp đầy</b>: tick cả dải giữa chương nhỏ nhất và lớn nhất.\n"
+        "• <b>♻️ Bỏ chọn</b>: xoá hết lựa chọn.\n"
+        "• Danh sách nút chỉ hiện các chương đầu; chương sau hãy gõ tay.\n\n"
+        "<i>Cách 2 — gõ cùng link:</i>\n"
+        "• <code>ch 9</code> — chương 9\n"
+        "• <code>ch 9-11</code> — chương 9 đến 11\n"
+        "• <code>ch 2, 5</code> — chương 2 và 5\n"
+        "Ví dụ: <code>https://youtu.be/xxxx ch 20-22</code>\n\n"
+        "📘 Gửi file <b>.epub / .pdf / .md</b> hoặc link bài báo để tóm tắt · podcast · dịch."
+    )
+    return text, keyboard([_back("nav:main")])
 
 
 def status_line(settings: dict[str, Any], reader_name: str) -> str:
