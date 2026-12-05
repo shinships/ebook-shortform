@@ -128,12 +128,9 @@ def build_voice_map(
         overrides[host_sp.id] = host_voice
     if guest_voice and guest_sp and guest_sp.id not in overrides:
         overrides[guest_sp.id] = guest_voice
-    if narrator in {resolve_voice_code(v, engine=engine) for v in overrides.values()}:
-        print("   ⚠️ Giọng dẫn trùng giọng một vai trong video — người nghe sẽ khó phân biệt lời dẫn.")
-
     roster = plan.gender_roster(default_gender=voice_gender(narrator, engine) or "male")
     voice_map = pick_voices_for_cast(roster, engine=engine, host_voice=narrator, overrides=overrides or None)
-    voice_map = assign_overflow_voices(plan.turns, voice_map, engine=engine, reserved={narrator})
+    voice_map = assign_overflow_voices(plan.turns, voice_map, engine=engine)
     voice_map["HOST"] = narrator
     return voice_map
 

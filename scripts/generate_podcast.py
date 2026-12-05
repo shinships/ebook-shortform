@@ -956,21 +956,11 @@ def create_podcast_for_book(
                     f"— đọc nguyên văn, đã bỏ tên ở đầu lượt, tự động chọn giọng theo giới tính."
                 )
                 roster = plan.gender_roster()
-
-                # Video có từ 2 giọng nam trở lên: gán thẳng giọng mặc định người
-                # dùng đã chọn (target_voice) cho vai khách mời nam đầu tiên, thay
-                # vì để pick_voices_for_cast() né nó — giữ đúng bản sắc giọng đọc
-                # quen thuộc của kênh cho vai khách mời, các vai nam còn lại mới
-                # tự động chọn giọng khác để phân biệt.
                 overrides: dict[str, str] = {}
-                male_ids = [sid for sid, g in roster.items() if g == "male"]
-                if len(male_ids) >= 2:
-                    guest_male = next(
-                        (s.id for s in plan.speakers if s.role == "guest" and roster.get(s.id) == "male"),
-                        None,
-                    )
-                    if guest_male:
-                        overrides[guest_male] = target_voice
+                if voice:
+                    male_ids = [sid for sid, g in roster.items() if g == "male"]
+                    if male_ids:
+                        overrides[male_ids[0]] = target_voice
 
                 multi_voice_map = pick_voices_for_cast(
                     roster, engine=active_engine, overrides=overrides or None,

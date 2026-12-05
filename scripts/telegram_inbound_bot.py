@@ -398,12 +398,12 @@ class TelegramBookBot:
     def _load_settings(self) -> dict[str, Any]:
         env = load_env(ENV_PATH)
         def_engine = os.environ.get("TTS_ENGINE") or env.get("TTS_ENGINE") or "zerotts"
-        def_voice = "maichi" if def_engine == "zerotts" else "Minh Quân"
+        def_voice = DEFAULT_FALLBACK_VOICE_ZEROTTS if def_engine == "zerotts" else DEFAULT_FALLBACK_VOICE_VIENEU
         default = {
             "default_mode": "ask",  # "ask", "summarize", "translate", "both"
             "model": "gemini-3.7-flash",  # "gemini-3.7-flash", "gemini-2.5-pro"
             "engine": def_engine,  # "zerotts" (CPU 48kHz), "vieneu", "vbee"
-            "voice": def_voice,  # Giọng đọc mặc định (maichi cho ZeroTTS, Minh Quân cho VieNeu)
+            "voice": def_voice,  # Giọng đọc mặc định (maichi cho ZeroTTS, Xuân Vĩnh cho VieNeu)
             "podcast_speed": 1.15,  # Tốc độ đọc mặc định 1.15x (cho phép 1.1x, 1.15x, 1.2x)
             "weekly_recommendation": {
                 "enabled": True,
@@ -4651,7 +4651,7 @@ class TelegramBookBot:
         # vai phụ phải dùng chung giọng thì tránh trùng với lượt kề.
         roster = plan.gender_roster(default_gender=voice_gender(host_voice, engine_code) or "male")
         voice_map = pick_voices_for_cast(roster, engine=engine_code, host_voice=host_voice)
-        voice_map = assign_overflow_voices(plan.turns, voice_map, engine=engine_code, reserved={host_voice})
+        voice_map = assign_overflow_voices(plan.turns, voice_map, engine=engine_code)
         voice_map["HOST"] = host_voice
         print(f"🎭 Dàn giọng: {describe_cast(voice_map, engine_code)}")
 

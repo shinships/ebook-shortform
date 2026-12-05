@@ -38,7 +38,8 @@ ZEROTTS_POPULAR_VOICES = {
 
 # ── 2. Danh mục giọng đọc VieNeu-TTS v3 Turbo (On-device 48kHz) ──
 VIENEU_POPULAR_VOICES = {
-    "Minh Quân": "HN - Minh Quân (Nam Bắc, tự nhiên, sinh động - Mặc định VieNeu)",
+    "Xuân Vĩnh": "HN - Xuân Vĩnh (Nam Bắc, tự nhiên - Mặc định VieNeu)",
+    "Minh Quân": "HN - Minh Quân (Nam Bắc, tự nhiên, sinh động)",
     "Thái Sơn": "SG - Thái Sơn (Nam Nam, kể chuyện / audiobook truyền cảm)",
     "Anh Khôi": "HN - Anh Khôi (Nam Bắc, kể chuyện / sách nói trầm ấm)",
     "Quỳnh Anh": "HN - Quỳnh Anh (Nữ Bắc, đọc truyện / diễn cảm sâu lắng)",
@@ -59,7 +60,6 @@ VIENEU_POPULAR_VOICES = {
     "Kim Thanh": "SG - Kim Thanh (Nữ Nam, đọc truyện)",
     "Minh Triết": "SG - Minh Triết (Nam Nam, tin tức)",
     "Thùy Dung": "SG - Thùy Dung (Nữ Nam, tin tức)",
-    "Xuân Vĩnh": "HN - Xuân Vĩnh (Nam Bắc, tự nhiên)",
 }
 
 # ── 3. Danh mục giọng đọc Vbee AIVoice (Cloud API) ──
@@ -140,15 +140,14 @@ VOICE_PROFILES: dict[str, dict[str, str]] = {
 _UNPROFILED_VOICES = sorted(set(POPULAR_VOICES) - set(VOICE_PROFILES))
 
 # ── 3c. Thứ tự ưu tiên khi phân vai giọng đọc ──
-# Xếp theo ĐỘ KHÁC BIỆT ÂM SẮC, không theo bảng chữ cái: hai phần tử đầu mỗi danh
-# sách là cặp nghe khác nhau rõ nhất, nên cast 2 người là tối ưu mà không cần
-# xử lý đặc biệt. Cặp nam vieneu (Minh Quân + Anh Khôi) trùng đúng cặp đã chọn
-# tay trong scripts/build_dual_host_podcast.py.
+# Xếp theo thứ tự ưu tiên cố định cho từng giới tính (từ người nói nhiều đến nói ít):
+# - Nam (VieNeu): Xuân Vĩnh → Minh Quân → Adam → Thanh Bình → ...
+# - Nữ (VieNeu):  Thục Đoan → Trúc Ly → ...
 CASTING_ORDER: dict[str, dict[str, list[str]]] = {
     "vieneu": {
-        "male":   ["Minh Quân", "Anh Khôi", "Thái Sơn", "Thanh Bình", "Minh Đức",
-                   "Phạm Tuyên", "Xuân Vĩnh", "Adam", "Đức Trí", "Minh Triết", "Quang Sơn"],
-        "female": ["Ngọc Huyền", "Quỳnh Anh", "Thục Đoan", "Trúc Ly", "Ngọc Linh",
+        "male":   ["Xuân Vĩnh", "Minh Quân", "Adam", "Thanh Bình", "Anh Khôi",
+                   "Thái Sơn", "Minh Đức", "Phạm Tuyên", "Đức Trí", "Minh Triết", "Quang Sơn"],
+        "female": ["Thục Đoan", "Trúc Ly", "Ngọc Huyền", "Quỳnh Anh", "Ngọc Linh",
                    "Mai Anh", "Đoan Trang", "Mỹ Duyên", "Kim Thanh", "Thùy Dung", "Ngọc Trân"],
     },
     "zerotts": {
@@ -316,7 +315,7 @@ VOICE_TO_READER_NAME = {
 }
 
 DEFAULT_FALLBACK_VOICE_ZEROTTS = "maichi"
-DEFAULT_FALLBACK_VOICE_VIENEU = "Minh Quân"
+DEFAULT_FALLBACK_VOICE_VIENEU = "Xuân Vĩnh"
 DEFAULT_FALLBACK_VOICE_VBEE = "hn_female_maiphuong_vdts_48k-fhg"
 
 VBEE_TTS_URL = "https://vbee.vn/api/v1/tts"
@@ -560,18 +559,13 @@ def pick_voices_for_cast(
       - [("MC", "male"), ("GUEST", "female")]
       - [{"id": "MC", "gender": "male", "region": "north"}, ...]
 
-    Bảo đảm: mỗi người một giọng khác nhau, đúng giới tính, không trùng host_voice,
-    ưu tiên cùng vùng miền với host, và TẤT ĐỊNH (cùng input → cùng output).
+    Bảo đảm: mỗi người trong roster một giọng khác nhau, đúng giới tính theo đúng
+    thứ tự ưu tiên CASTING_ORDER, và TẤT ĐỊNH (cùng input → cùng output).
     """
     eng = (engine or get_default_engine()).lower().strip()
     entries = _normalize_roster(roster)
 
     reserved: set[str] = set()
-    host_code: str | None = None
-    if host_voice:
-        host_code = resolve_voice_code(host_voice, engine=eng)
-        reserved.add(host_code)
-        prefer_region = prefer_region or voice_region(host_code, eng)
     prefer_region = normalize_region(prefer_region)
 
     assigned: dict[str, str] = {}
@@ -603,12 +597,10 @@ def pick_voices_for_cast(
 
         if free:
             picked = free[0]
-        elif [v for v in ordered if v != host_code]:
+        elif ordered:
             # Tầng 1 — xoay vòng trong cùng giới tính (chỉ chạm tới khi số người nói
             # cùng giới vượt số giọng có sẵn: >11 với vieneu, >4 với zerotts).
-            # Loại host_code khỏi vòng xoay để giọng dẫn luôn còn phân biệt được.
-            recycle = [v for v in ordered if v != host_code]
-            picked = recycle[idx % len(recycle)]
+            picked = ordered[idx % len(ordered)]
             print(
                 f"⚠️ [casting] Hết giọng {gender} riêng biệt cho engine '{eng}'; "
                 f"'{sid}' dùng lại giọng {get_reader_name(picked, eng)}.",
@@ -1232,7 +1224,7 @@ def call_zerotts_tts(
 def call_vieneu_tts(
     text: str,
     output_path: Path,
-    voice: str = "Minh Quân",
+    voice: str = "Xuân Vĩnh",
     ref_audio: str | Path | None = None,
     speed: float = 1.0,
 ) -> bool:

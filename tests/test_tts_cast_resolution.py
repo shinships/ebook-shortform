@@ -91,6 +91,49 @@ class ResolveCastTests(unittest.TestCase):
         render_vbee.assert_not_called()
         self.assertIn("không tự động thay thế HOST", stderr.getvalue())
 
+    def test_vieneu_default_voice_and_casting_matrix(self) -> None:
+        self.assertEqual(tts.DEFAULT_FALLBACK_VOICE_VIENEU, "Xuân Vĩnh")
+
+        # Video 2 Nam (Người nói nhiều / Người nói ít): Xuân Vĩnh / Minh Quân
+        two_males = tts.pick_voices_for_cast(
+            {"S1": "male", "S2": "male"},
+            engine="vieneu",
+            host_voice="Xuân Vĩnh",
+        )
+        self.assertEqual(two_males, {"S1": "Xuân Vĩnh", "S2": "Minh Quân"})
+
+        # Video 1 Nam + 1 Nữ: Xuân Vĩnh / Thục Đoan
+        male_female = tts.pick_voices_for_cast(
+            {"S1": "male", "S2": "female"},
+            engine="vieneu",
+            host_voice="Xuân Vĩnh",
+        )
+        self.assertEqual(male_female, {"S1": "Xuân Vĩnh", "S2": "Thục Đoan"})
+
+        # Video 2 Nữ (Người nói nhiều / Người nói ít): Thục Đoan / Trúc Ly
+        two_females = tts.pick_voices_for_cast(
+            {"S1": "female", "S2": "female"},
+            engine="vieneu",
+            host_voice="Xuân Vĩnh",
+        )
+        self.assertEqual(two_females, {"S1": "Thục Đoan", "S2": "Trúc Ly"})
+
+        # Video 3+ giọng nam: thêm theo ưu tiên Adam, Thanh Bình
+        four_males = tts.pick_voices_for_cast(
+            {"S1": "male", "S2": "male", "S3": "male", "S4": "male"},
+            engine="vieneu",
+            host_voice="Xuân Vĩnh",
+        )
+        self.assertEqual(
+            four_males,
+            {
+                "S1": "Xuân Vĩnh",
+                "S2": "Minh Quân",
+                "S3": "Adam",
+                "S4": "Thanh Bình",
+            },
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
