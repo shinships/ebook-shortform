@@ -51,6 +51,7 @@ def send_article_to_telegram(
     tags: list[str] | None = None,
     engine_name: str = "ZeroTTS",
     video_title: str | None = None,
+    is_translation: bool = True,
 ) -> None:
     """Gửi bản dịch bài viết và audio MP3 tới Telegram."""
     env = load_env(ENV_PATH)
@@ -111,7 +112,7 @@ def send_article_to_telegram(
             "chat_id": chat_id,
             "caption": caption,
             "parse_mode": "HTML",
-            "title": f"[Dịch] {title}",
+            "title": f"[Dịch] {title}" if is_translation else title,
             "performer": f"{author} • {reader_name}",
         }
         if topic_id:
@@ -248,6 +249,7 @@ def main():
             tags=translated.tags,
             engine_name=engine_label,
             video_title=article.video_title,
+            is_translation=not translated.source_is_vi,
         )
 
     print("\n🎉 HOÀN TẤT TÁC VỤ!")

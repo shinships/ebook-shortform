@@ -134,6 +134,8 @@ class TranslatedArticle:
     md_path: Path | None = None
     audio_path: Path | None = None
     key_points: list[str] = field(default_factory=list)
+    # True khi bài gốc vốn đã là tiếng Việt: không dịch, không gắn nhãn "bản dịch".
+    source_is_vi: bool = False
 
     @property
     def tags_str(self) -> str:
@@ -425,17 +427,66 @@ def _check_name_consistency(names: list[str], source: list[str], translated: lis
     return [n for n in names if src.count(n) >= 2 and dst.count(n) * 2 < src.count(n)]
 
 
+# Chữ cái chỉ có trong tiếng Việt (nguyên âm mang dấu thanh/dấu mũ, đ).
+_VI_DIACRITIC_RE = re.compile(
+    "[ăâđêôơư"
+    "àáạảãằắặẳẵầấậẩẫèéẹẻẽềếệểễìíịỉĩòóọỏõồốộổỗờớợởỡùúụủũừứựửữỳýỵỷỹ]",
+    re.IGNORECASE,
+)
+
+
+def is_vietnamese_text(text: str, sample_chars: int = 3000, threshold: float = 0.08) -> bool:
+    """Ước lượng văn bản có phải tiếng Việt không, theo tỉ lệ chữ có dấu tiếng Việt.
+
+    Bài tiếng Anh gần như 0; bài tiếng Việt thường 0,2-0,3 (tính trên chữ cái).
+    """
+    sample = (text or "")[:sample_chars]
+    letters = sum(1 for ch in sample if ch.isalpha())
+    if letters < 20:
+        return False
+    return len(_VI_DIACRITIC_RE.findall(sample)) / letters >= threshold
+
+
+# Câu LLM tự nhận xét thay vì trả bản dịch — không được dùng làm tiêu đề/nội dung.
+_META_REPLY_PATTERNS = (
+    "văn bản bạn cung cấp",
+    "nội dung bạn cung cấp",
+    "bài viết bạn cung cấp",
+    "vốn đã được viết",
+    "đã được viết bằng tiếng việt",
+    "đã là tiếng việt",
+    "dưới đây là bản dịch",
+    "bản dịch tiếng việt của",
+    "here is the translation",
+    "already in vietnamese",
+)
+
+
+def _is_meta_reply(line: str) -> bool:
+    low = (line or "").strip().lower()
+    return any(p in low for p in _META_REPLY_PATTERNS)
+
+
+def _pick_title(candidate: str | None, fallback: str) -> str:
+    """Tiêu đề ứng viên nếu dùng được, ngược lại trả tiêu đề gốc."""
+    cand = (candidate or "").strip().strip('"\'*#“”').strip()
+    if not cand or _is_meta_reply(cand):
+        return fallback
+    return cand
+
+
 def translate_video_title(title: str, llm: LLMClient) -> str:
     """Tiêu đề video → tên tập podcast tiếng Việt (giữ tên riêng, không ngoặc)."""
     try:
-        return llm.complete(
+        res = llm.complete(
             system=(
                 "Dịch tiêu đề video sau sang tiếng Việt tự nhiên, súc tích như tên một tập podcast. "
                 "Giữ nguyên tên người, công ty, sản phẩm. Không ngoặc, không giải thích, không dấu nháy."
             ),
             messages=[{"role": "user", "content": title}],
             max_tokens=100,
-        ).strip().strip('"\'*#“”')
+        )
+        return _pick_title(res, title)
     except Exception:
         return title
 
@@ -621,11 +672,21 @@ def translate_article(
     if llm is None:
         llm = LLMClient(model=model)
 
-    print(f"🧠 Đang dịch bài viết '{article.title}' ({article.word_count} từ) bằng AI ({llm.model})...")
+    source_is_vi = is_vietnamese_text(f"{article.title}\n{article.text}")
 
     # Nếu bài viết rất dài (> 12.000 ký tự), chia đoạn để dịch đảm bảo chất lượng
     max_chunk_chars = 12000
-    if len(article.text) > max_chunk_chars:
+    if source_is_vi:
+        # Bài gốc đã là tiếng Việt: gọi LLM "dịch" chỉ khiến nó trả lời kiểu
+        # "Văn bản bạn cung cấp vốn đã được viết bằng Tiếng Việt." và câu đó
+        # bị lấy làm tiêu đề. Giữ nguyên tiêu đề và nội dung gốc.
+        print(f"ℹ️ Bài viết '{article.title}' đã là tiếng Việt — bỏ qua bước dịch.")
+        if on_progress:
+            on_progress("Bài viết đã là tiếng Việt — bỏ qua bước dịch.", llm.model)
+        title_vi = (article.chapter_title or article.title) if article.is_chapter else article.title
+        content_vi = article.text
+    elif len(article.text) > max_chunk_chars:
+        print(f"🧠 Đang dịch bài viết '{article.title}' ({article.word_count} từ) bằng AI ({llm.model})...")
         paragraphs = article.text.split("\n\n")
         chunks = []
         current_chunk = []
@@ -663,21 +724,28 @@ def translate_article(
             if idx == 1:
                 # Trích xuất tiêu đề dịch ở phần đầu nếu có markdown header
                 lines = res.splitlines()
+                if lines and _is_meta_reply(lines[0]):
+                    res = "\n".join(lines[1:]).strip()
+                    lines = res.splitlines()
                 if lines and lines[0].startswith(("#", "**")):
-                    title_vi = lines[0].strip("#* ").strip()
+                    title_vi = _pick_title(lines[0], "")
             translated_chunks.append(res)
 
         content_vi = "\n\n".join(translated_chunks)
         if not title_vi:
             try:
-                title_vi = llm.complete(
-                    system="Dịch tiêu đề bài viết sau sang tiếng Việt tự nhiên, không thêm dấu ngoặc hay giải thích:",
-                    messages=[{"role": "user", "content": article.title}],
-                    max_tokens=100,
-                ).strip().strip('"\'*#')
+                title_vi = _pick_title(
+                    llm.complete(
+                        system="Dịch tiêu đề bài viết sau sang tiếng Việt tự nhiên, không thêm dấu ngoặc hay giải thích:",
+                        messages=[{"role": "user", "content": article.title}],
+                        max_tokens=100,
+                    ),
+                    article.title,
+                )
             except Exception:
                 title_vi = article.title
     else:
+        print(f"🧠 Đang dịch bài viết '{article.title}' ({article.word_count} từ) bằng AI ({llm.model})...")
         if on_progress:
             on_progress("Đang dịch toàn văn nội dung...", llm.model)
         prompt = (
@@ -694,19 +762,23 @@ def translate_article(
         ).strip()
 
         lines = res.splitlines()
+        # Bỏ câu nhận xét của LLM ở đầu (không để TTS đọc, không làm tiêu đề)
+        while lines and (not lines[0].strip() or _is_meta_reply(lines[0])):
+            lines = lines[1:]
+        res = "\n".join(lines).strip()
         first_line = lines[0].strip() if lines else ""
         if first_line.startswith(("#", "**")):
-            title_vi = first_line.strip("#* ").strip()
+            title_vi = _pick_title(first_line, article.title)
             content_vi = "\n".join(lines[1:]).strip()
-        elif len(first_line) < 150 and not first_line.endswith("."):
-            title_vi = first_line
+        elif first_line and len(first_line) < 150 and not first_line.endswith("."):
+            title_vi = _pick_title(first_line, article.title)
             content_vi = "\n".join(lines[1:]).strip()
         else:
             title_vi = article.title
             content_vi = res
 
     # Nếu nội dung là 1 Chapter của video YouTube: đảm bảo title_vi là tiêu đề chương tiếng Việt súc tích
-    if article.is_chapter:
+    if article.is_chapter and not source_is_vi:
         try:
             ch_raw = article.chapter_title or article.title
             ch_prompt = (
@@ -716,7 +788,8 @@ def translate_article(
                 system="Bạn là chuyên gia biên dịch ngôn ngữ. Hãy dịch tên chương súc tích, tự nhiên, không thêm số thứ tự.",
                 messages=[{"role": "user", "content": ch_prompt}],
                 max_tokens=60,
-            ).strip().strip('"\'*#')
+            )
+            ch_vi = _pick_title(ch_vi, "")
             if ch_vi:
                 title_vi = ch_vi
         except Exception:
@@ -791,6 +864,7 @@ def translate_article(
         tags=tags,
         md_path=md_path,
         key_points=key_points,
+        source_is_vi=source_is_vi,
     )
 
 
@@ -867,7 +941,10 @@ def generate_article_audio(
     # Biên soạn kịch bản đọc bài viết với lời dẫn chuyên nghiệp
     clean_body = clean_text_for_tts(translated.content_vi)
     spoken_intro = f"{translated.title_vi}.\n\n"
-    if translated.original.is_chapter:
+    if translated.source_is_vi:
+        owner = "của kênh" if translated.original.is_chapter else "của tác giả"
+        spoken_outro = f"\n\nCác bạn vừa lắng nghe {'' if translated.original.is_chapter else 'bài viết '}{translated.title_vi} {owner} {translated.original.author}. Cảm ơn các bạn đã lắng nghe!"
+    elif translated.original.is_chapter:
         spoken_outro = f"\n\nCác bạn vừa lắng nghe bản dịch {translated.title_vi} của kênh {translated.original.author}. Cảm ơn các bạn đã lắng nghe!"
     else:
         spoken_outro = f"\n\nCác bạn vừa lắng nghe bản dịch bài viết {translated.title_vi} của tác giả {translated.original.author}. Cảm ơn các bạn đã lắng nghe!"
