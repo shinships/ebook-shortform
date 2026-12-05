@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 import tempfile
@@ -108,6 +109,33 @@ class BooksSyncTests(unittest.TestCase):
         (self.src / "notes.txt").write_text("hi")
         (self.src / "a_short.analysis.json").write_text("{}")
         self.assertEqual(self.run_sync()["copied"], ["a_short.epub"])
+
+    def test_changing_dest_dir_resets_sync_history(self) -> None:
+        dst1 = self.tmp / "books1"
+        dst2 = self.tmp / "books2"
+        dst1.mkdir()
+        dst2.mkdir()
+        make_epub(self.src / "a_short.epub")
+
+        self.assertEqual(books.sync(self.src, dst1, state_path=self.state, now=NOW)["copied"], ["a_short.epub"])
+        (dst1 / "a_short.epub").unlink()
+        self.assertEqual(books.sync(self.src, dst1, state_path=self.state, now=NOW)["copied"], [])
+
+        # Đổi sang thư mục đích mới (vd. ~/Documents/Kindle): phải copy lại 1 lần rồi mới nhớ lịch sử xoá
+        self.assertEqual(books.sync(self.src, dst2, state_path=self.state, now=NOW)["copied"], ["a_short.epub"])
+        self.assertTrue((dst2 / "a_short.epub").is_file())
+        (dst2 / "a_short.epub").unlink()
+        self.assertEqual(books.sync(self.src, dst2, state_path=self.state, now=NOW)["copied"], [])
+
+    def test_legacy_state_without_dest_key_resets_for_new_dest(self) -> None:
+        make_epub(self.src / "a_short.epub")
+        self.state.parent.mkdir(parents=True, exist_ok=True)
+        self.state.write_text(json.dumps({"a_short.epub": "123:456"}), encoding="utf-8")
+
+        result = self.run_sync()
+        self.assertEqual(result["copied"], ["a_short.epub"])
+        saved = json.loads(self.state.read_text(encoding="utf-8"))
+        self.assertEqual(saved.get("__dest__"), str(self.dst.resolve()))
 
 
 class StableIdentifierTests(unittest.TestCase):

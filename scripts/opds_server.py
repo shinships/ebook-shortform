@@ -45,6 +45,9 @@ def load_auth_token():
                 return tok
         except Exception:
             pass
+    env_tok = os.environ.get("OPDS_AUTH_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
     raise RuntimeError("Missing or empty auth token in ~/.config/kindle-remote/token")
 
 
@@ -168,7 +171,11 @@ def extract_book_metadata(file_path, source_key, ext, mtime, filesize):
 
 def scan_books(sources):
     books = []
-    for source_key, root_dir, allowed_exts in sources:
+    # Quét "hearo" trước để sách đồng bộ sang inbox (~/Documents/Kindle) luôn giữ source_key="hearo" và không bị trùng
+    ordered_sources = sorted(sources, key=lambda s: 0 if s[0] == "hearo" else 1)
+    seen_paths: set[str] = set()
+    seen_names: set[str] = set()
+    for source_key, root_dir, allowed_exts in ordered_sources:
         if not os.path.isdir(root_dir):
             continue
         root_real = os.path.realpath(root_dir)
@@ -187,6 +194,12 @@ def scan_books(sources):
                         continue
                     if not is_contained_regular_file(root_real, entry.path):
                         continue
+                    real_entry_path = os.path.realpath(entry.path)
+                    norm_name = unicodedata.normalize("NFC", name).casefold()
+                    if real_entry_path in seen_paths or norm_name in seen_names:
+                        continue
+                    seen_paths.add(real_entry_path)
+                    seen_names.add(norm_name)
                     try:
                         st = entry.stat(follow_symlinks=False)
                     except OSError:

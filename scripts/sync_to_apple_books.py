@@ -103,7 +103,11 @@ def sync(
     """Copy epub trong source_dir sang dest_dir. Trả về {copied, skipped, pending, conflicts}."""
     result: Dict[str, List[str]] = {"copied": [], "skipped": [], "pending": [], "conflicts": []}
     state = _load_state(state_path)
+    dest_key = str(dest_dir.resolve())
     changed = False
+    if state and state.get("__dest__") != dest_key:
+        state = {"__dest__": dest_key}
+        changed = True
 
     for src in sorted(source_dir.glob("*.epub")):
         if not src.is_file():
@@ -140,6 +144,7 @@ def sync(
         result["copied"].append(src.name)
 
     if changed and not dry_run:
+        state["__dest__"] = dest_key
         _save_state(state_path, state)
     return result
 
