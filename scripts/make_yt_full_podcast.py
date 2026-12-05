@@ -376,13 +376,6 @@ def run_full_podcast(
         print(f"\n📢 Đang gửi {len(paths)} tập Podcast sang Telegram...")
         engine_label = {"zerotts": "ZeroTTS", "vieneu": "VieNeu"}.get(engine, "Vbee")
 
-        tags_list = ["#podcast", "#daydu", "#phanbien"]
-        for s in plan.speakers:
-            clean_tag = re.sub(r"[^\w]", "", s.name.lower())
-            if clean_tag:
-                tags_list.append(f"#{clean_tag}")
-        tags_str = " ".join(dict.fromkeys(tags_list))
-
         for i, pth in enumerate(paths, 1):
             episode_title = build_episode_display_title(
                 vtitle, chapter_spec, part_name, episode_index=i, episode_count=len(paths),
@@ -395,8 +388,7 @@ def run_full_podcast(
                 f"👤 <b>Diễn giả:</b> {speakers_display_str}",
                 f"🎭 <b>Dàn giọng:</b> {describe_cast(voice_map, engine)}",
                 f"🎙️ {engine_label} 48kHz ({speed}x) • {size_mb:.1f} MB",
-                f"💡 <i>Toàn văn đối thoại nguyên bản + Lời dẫn & Phản biện mở rộng ở cuối tập.</i>",
-                tags_str,
+                "📝 Toàn văn đối thoại nguyên bản, kèm lời dẫn và phản biện mở rộng ở cuối tập.",
             ])
             success = send_document(
                 bot_token=bot_token,

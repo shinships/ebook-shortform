@@ -20,7 +20,6 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from xml.sax.saxutils import escape
 
-from ebook_translator.core.tags import generate_topic_tags
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent.parent.parent
 PODCASTS_DIR = PROJECT_DIR / "output" / "podcasts"
@@ -62,7 +61,7 @@ def _read_env_value(key: str) -> str:
 def _load_env_file() -> None:
     """Nạp .env vào os.environ, không ghi đè biến môi trường đã có sẵn.
 
-    Module này chỉ import `core.tags` nên không đi qua `core.llm` — nơi duy nhất
+    Module này không import `core.llm` — nơi duy nhất
     gọi `_load_env_file()` lúc import. Nếu không tự nạp ở đây thì
     `PODCAST_SERVER_BASE_URL` trong .env sẽ không tới được `get_base_url()`
     khi chạy podcast_server.py độc lập.
@@ -370,6 +369,42 @@ def _format_timestamp(seconds: float) -> str:
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
 
 
+def short_description(text: str, max_chars: int = 220) -> str:
+    """Rút gọn văn bản thành mô tả ngắn (cắt theo ranh giới câu, bỏ markdown/hashtag)."""
+    t = re.sub(r"(?<!\w)#\w+", "", text or "")
+    t = re.sub(r"[*_`>]+", "", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    if len(t) <= max_chars:
+        return t
+    out = ""
+    for sentence in re.split(r"(?<=[.!?…])\s+", t):
+        if len(out) + len(sentence) + 1 > max_chars:
+            break
+        out = f"{out} {sentence}".strip()
+    if not out:
+        out = t[: max_chars - 1].rsplit(" ", 1)[0].rstrip(",;:") + "…"
+    return out
+
+
+def episode_description(mp3_path: Path | None, fallback: str = "", max_chars: int = 220) -> str:
+    """Mô tả ngắn của tập: ưu tiên summary trong file .notes.json, sau đó tới fallback."""
+    if mp3_path is not None:
+        path = episode_notes_path(Path(mp3_path))
+        if path.exists():
+            try:
+                summary = str(json.loads(path.read_text(encoding="utf-8")).get("summary") or "")
+            except (OSError, ValueError):
+                summary = ""
+            if summary.strip():
+                return short_description(summary, max_chars)
+    return short_description(fallback, max_chars)
+
+
+def description_line(description: str) -> str:
+    """Dòng mô tả cho caption Telegram (parse_mode HTML)."""
+    return f"📝 {html.escape(description.strip())}" if description and description.strip() else ""
+
+
 def _notes_sidecar_text(mp3_path: Path) -> str:
     path = episode_notes_path(mp3_path)
     if not path.exists():
@@ -398,7 +433,7 @@ def find_show_notes_for_audio(mp3_path: Path) -> str:
     Định dạng chuẩn theo yêu cầu:
     [🎬 Từ: ...] (nếu có)
     [👤 Kênh/Tác giả: ...] (nếu có)
-    📝 #podcast (nếu audio dài >3MB) hoặc #audio (nếu audio ngắn) + 1 keyword hashtag
+    📝 mô tả ngắn (lấy từ file nội dung), sau đó là tóm tắt / ý chính / chương
     """
     stem = mp3_path.stem
     clean_stem = (
@@ -452,25 +487,6 @@ def find_show_notes_for_audio(mp3_path: Path) -> str:
             except Exception:
                 continue
 
-    if not tag_line:
-        # Tính toán theo chuẩn: #podcast (nếu >3MB) hoặc #audio (nếu ngắn) + 1 keyword hashtag
-        try:
-            size = mp3_path.stat().st_size
-        except Exception:
-            size = 0
-        is_long = size > 3 * 1024 * 1024 or "_chuyen_sau" in mp3_path.stem or "_deep" in mp3_path.stem
-        type_tag = "#podcast" if is_long else "#audio"
-        clean_title = clean_episode_title(stem, mp3_path)
-        raw_tags = generate_topic_tags(clean_title, text_content[:500] if text_content else "", output_type="")
-        kw_cands = [
-            t for t in raw_tags
-            if t.lower() not in ("#podcast", "#audio", "#short", "#dich", "#article", "#shortform", "#kienthuc")
-        ]
-        chosen_kw = kw_cands[0] if kw_cands else "#kienthuc"
-        if not chosen_kw.startswith("#"):
-            chosen_kw = f"#{chosen_kw}"
-        tag_line = f"📝 {type_tag} {chosen_kw}"
-
     summary_extra = ""
     if text_content:
         parts = re.split(r">\s*📝\s*.*", text_content, maxsplit=1)
@@ -486,6 +502,10 @@ def find_show_notes_for_audio(mp3_path: Path) -> str:
     if sidecar:
         # Ý chính + mốc chương có giá trị hơn 800 ký tự đầu của kịch bản.
         summary_extra = f"\n\n{sidecar}"
+
+    if not tag_line and not summary_extra:
+        desc = short_description(text_content) if text_content else ""
+        tag_line = f"📝 {desc}" if desc else ""
 
     return f"{prefix}{tag_line}{summary_extra}".strip()
 

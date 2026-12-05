@@ -65,7 +65,7 @@ from ebook_translator.core.tts import (
     write_mp3_chapters,
 )
 from ebook_translator.core.article import clean_text_for_tts
-from ebook_translator.core.podcast_rss import write_episode_notes
+from ebook_translator.core.podcast_rss import description_line, episode_description, short_description, write_episode_notes
 from ebook_translator.core.speakers import SpeakerPlan, detect_speakers
 
 ENV_PATH = PROJECT_DIR / ".env"
@@ -168,6 +168,29 @@ def _split_paragraph_chunks(text: str, max_chars: int) -> list[str]:
     if cur.strip():
         chunks.append(cur)
     return chunks
+
+
+def describe_episode(script: str, title: str, llm: LLMClient | None = None) -> str:
+    """Viết 1 câu mô tả ngắn nội dung tập podcast (dùng cho caption và show notes)."""
+    if not script.strip():
+        return ""
+    try:
+        llm = llm or LLMClient()
+        res = llm.complete(
+            system="Bạn viết mô tả ngắn, sắc gọn cho các tập podcast tiếng Việt.",
+            messages=[{"role": "user", "content": (
+                f"Viết đúng 1 câu tiếng Việt (tối đa 35 từ) mô tả nội dung chính của tập podcast "
+                f"\"{title}\" dưới đây. Đi thẳng vào nội dung, không rào đón kiểu 'Tập podcast này...', "
+                f"không hashtag, không giải thích thêm.\n\n{script[:6000]}"
+            )}],
+            max_tokens=200,
+            temperature=0.3,
+        )
+    except Exception as e:
+        print(f"⚠️ Không tạo được mô tả ngắn cho tập: {e}")
+        return ""
+    lines = [ln.strip().strip('"“”*') for ln in (res or "").splitlines() if ln.strip()]
+    return short_description(lines[0]) if lines else ""
 
 
 def condense_source(text: str, llm: LLMClient, max_chars: int, title: str, max_passes: int = 2) -> str:
@@ -990,6 +1013,11 @@ def create_podcast_for_book(
         print("🛑 Chế độ --script-only: Hoàn tất lưu kịch bản, bỏ qua tổng hợp âm thanh.")
         return script_file
 
+    if not episode_description(output_mp3):
+        desc = describe_episode(script, clean_title)
+        if desc:
+            write_episode_notes(output_mp3, summary=desc)
+
     if multi_voice_map is not None and multi_turns is not None:
         from ebook_translator.core.tts import render_multivoice
 
@@ -1049,21 +1077,7 @@ def create_podcast_for_book(
             if telegram_script.exists():
                 icon = "🎙️" if is_direct else ("🧠🎙️" if mode == "deep" else "⚡🎙️")
                 header = f"{icon} <b>{clean_title}</b>"
-                try:
-                    from ebook_translator.core.tags import generate_topic_tags
-                    raw_tags = generate_topic_tags(clean_stem, output_type="")
-                    keyword_candidates = [
-                        t for t in raw_tags
-                        if t.lower() not in ("#podcast", "#audio", "#short", "#dich", "#article", "#shortform", "#kienthuc")
-                    ]
-                    chosen_kw = keyword_candidates[0] if keyword_candidates else "#kienthuc"
-                    if not chosen_kw.startswith("#"):
-                        chosen_kw = f"#{chosen_kw}"
-                except Exception:
-                    chosen_kw = "#kienthuc"
-                is_long = (output_mp3.stat().st_size > 3 * 1024 * 1024) or (mode == "deep")
-                type_tag = "#podcast" if is_long else "#audio"
-                desc_line = f"📝 {type_tag} {chosen_kw}"
+                desc_line = description_line(episode_description(output_mp3, fallback=desc_type))
                 engine_tag = "ZeroTTS" if active_engine == "zerotts" else ("VieNeu" if active_engine == "vieneu" else "Vbee")
                 caption = (
                     f"{header}\n"

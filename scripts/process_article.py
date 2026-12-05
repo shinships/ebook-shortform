@@ -26,6 +26,7 @@ from ebook_translator.core.article import (
     translate_article,
 )
 from ebook_translator.core.llm import LLMClient
+from ebook_translator.core.podcast_rss import description_line, episode_description
 from ebook_translator.core.tags import format_tags, generate_topic_tags
 from ebook_translator.core.youtube import (
     format_time_str,
@@ -87,26 +88,15 @@ def send_article_to_telegram(
 
     # 2. Gửi file Audio MP3 nếu có
     if audio_path and audio_path.exists():
-        is_long = audio_path.stat().st_size > 3 * 1024 * 1024
-        type_tag = "#podcast" if is_long else "#audio"
-        raw_tags = tags if tags else generate_topic_tags(title, summary, domain, output_type="")
-        keyword_candidates = [
-            t for t in raw_tags
-            if t.lower() not in ("#podcast", "#audio", "#short", "#dich", "#article", "#shortform", "#kienthuc")
-        ]
-        if not keyword_candidates:
-            keyword_candidates = [t for t in raw_tags if t.lower() not in ("#podcast", "#audio", "#short", "#dich", "#article")]
-        chosen_kw = keyword_candidates[0] if keyword_candidates else "#kienthuc"
-        if not chosen_kw.startswith("#"):
-            chosen_kw = f"#{chosen_kw}"
-        desc_line = f"📝 {type_tag} {chosen_kw}"
+        desc_line = description_line(episode_description(audio_path, fallback=summary))
 
         audio_lines = [f"🎙️ <b>{title}</b>"]
         if video_title:
             audio_lines.append(f"🎬 <b>Từ video:</b> <i>{video_title}</i>")
         audio_lines.append(f"🔗: {author} • <b>Nguồn:</b> {domain}")
         audio_lines.append(f"🎧 {reader_name} ({engine_name}, {speed}x)")
-        audio_lines.append(desc_line)
+        if desc_line:
+            audio_lines.append(desc_line)
         caption = "\n".join(audio_lines)
         data = {
             "chat_id": chat_id,

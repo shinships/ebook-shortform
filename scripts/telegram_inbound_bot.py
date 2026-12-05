@@ -48,6 +48,7 @@ from ebook_translator.core.article import (
     translate_article,
 )
 from ebook_translator.core.llm import ANTIGRAVITY_DEFAULT_MODEL, LLMClient
+from ebook_translator.core.podcast_rss import description_line, episode_description
 from ebook_translator.core.tags import format_tags, generate_topic_tags
 from ebook_translator.core.sponsorblock import ALL_CATEGORIES, CATEGORY_LABELS_VI, DEFAULT_CATEGORIES
 from ebook_translator.core.youtube import (
@@ -4001,14 +4002,7 @@ class TelegramBookBot:
                         )
                         clean_title = clean_stem.replace("_", " ").strip()
                         engine_tag = "ZeroTTS" if engine_code == "zerotts" else ("VieNeu" if engine_code == "vieneu" else "Vbee")
-                        is_long = (mp3_path.stat().st_size > 3 * 1024 * 1024) or is_deep
-                        type_tag = "#podcast" if is_long else "#audio"
-                        raw_tags = generate_topic_tags(clean_stem, output_type="")
-                        kw_cands = [t for t in raw_tags if t.lower() not in ("#podcast", "#audio", "#short", "#dich", "#article", "#shortform", "#kienthuc")]
-                        chosen_kw = kw_cands[0] if kw_cands else "#kienthuc"
-                        if not chosen_kw.startswith("#"):
-                            chosen_kw = f"#{chosen_kw}"
-                        desc_line = f"📝 {type_tag} {chosen_kw}"
+                        desc_line = description_line(episode_description(mp3_path, fallback=sub_desc))
 
                         p_cap = (
                             f"{icon} <b>{clean_title}</b>\n"
@@ -4284,14 +4278,7 @@ class TelegramBookBot:
                 audio_title = clean_title
                 engine_tag = "ZeroTTS" if engine_code == "zerotts" else ("VieNeu" if engine_code == "vieneu" else "Vbee")
 
-                is_long = (mp3_path.stat().st_size > 3 * 1024 * 1024) or is_deep
-                type_tag = "#podcast" if is_long else "#audio"
-                raw_tags = generate_topic_tags(clean_stem, output_type="")
-                kw_cands = [t for t in raw_tags if t.lower() not in ("#podcast", "#audio", "#short", "#dich", "#article", "#shortform", "#kienthuc")]
-                chosen_kw = kw_cands[0] if kw_cands else "#kienthuc"
-                if not chosen_kw.startswith("#"):
-                    chosen_kw = f"#{chosen_kw}"
-                desc_line = f"📝 {type_tag} {chosen_kw}"
+                desc_line = description_line(episode_description(mp3_path, fallback=sub_desc))
 
                 caption = (
                     f"{header_title}\n"
@@ -4906,7 +4893,7 @@ class TelegramBookBot:
                     f"👤: {cast['author']} • <b>Nguồn:</b> {cast['domain']}",
                     f"🎭 {describe_cast(cast['voice_map'], engine_code)}",
                     f"🎙️ {engine_label} {speed}x • {size_mb:.1f}MB",
-                    f"📝 #podcast #daydu #phanbien",
+                    "📝 Toàn văn đối thoại nguyên bản, kèm lời dẫn và phản biện mở rộng ở cuối tập.",
                 ])
                 caption = "\n".join(l for l in caption.split("\n") if l)
                 self.send_audio(
@@ -5193,23 +5180,7 @@ class TelegramBookBot:
             engine_label = "ZeroTTS" if engine_code == "zerotts" else ("VieNeu" if engine_code == "vieneu" else "Vbee")
             source_icon = "🧠🎙️" if is_yt_podcast_deep else ("📺" if is_yt else "🌐")
             audio_type = "Audio tóm tắt (AI đúc kết)" if is_yt_podcast_deep else ("Bản Đọc" if is_yt else "Bản Đọc Nguyên Văn")
-            # Đánh giá file audio có dài không (>3MB tương đương ~3-5 phút, hoặc là podcast deep)
-            is_long = is_yt_podcast_deep or (audio_path.stat().st_size > 3 * 1024 * 1024)
-            type_tag = "#podcast" if is_long else "#audio"
-            
-            # 1 hashtag keyword theo nội dung/tiêu đề
-            raw_tags = generate_topic_tags(translated.title_vi, translated.summary_vi, article.domain, output_type="")
-            keyword_candidates = [
-                t for t in raw_tags
-                if t.lower() not in ("#podcast", "#audio", "#short", "#dich", "#article", "#shortform", "#kienthuc")
-            ]
-            if not keyword_candidates:
-                keyword_candidates = [t for t in raw_tags if t.lower() not in ("#podcast", "#audio", "#short", "#dich", "#article")]
-            chosen_kw = keyword_candidates[0] if keyword_candidates else "#kienthuc"
-            if not chosen_kw.startswith("#"):
-                chosen_kw = f"#{chosen_kw}"
-            
-            desc_line = f"📝 {type_tag} {chosen_kw}"
+            desc_line = description_line(episode_description(audio_path, fallback=translated.summary_vi))
 
             if article.is_chapter or article.chapter_title:
                 display_title = (article.chapter_title or translated.title_vi).strip()
@@ -5233,7 +5204,7 @@ class TelegramBookBot:
                 ]
             if article.sponsor_note:
                 caption_lines.append(f"🚫 Đã cắt {article.sponsor_note}")
-            caption = "\n".join(caption_lines)
+            caption = "\n".join(l for l in caption_lines if l)
             audio_title = display_title
             self.send_audio(
                 chat_id,
@@ -5270,7 +5241,7 @@ class TelegramBookBot:
                         f"🎧 {reader_name} ({engine_label}, {podcast_speed}x)",
                         desc_line,
                     ]
-                sync_audio_cap = "\n".join(sync_lines)
+                sync_audio_cap = "\n".join(l for l in sync_lines if l)
                 self.send_audio(
                     target_group_chat,
                     audio_path,
