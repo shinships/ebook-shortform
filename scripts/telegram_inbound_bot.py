@@ -5418,26 +5418,36 @@ class TelegramBookBot:
                 feed_path = PODCASTS_DIR / "feed.xml"
                 need_regen = False
                 old_filenames: set[str] = set()
+                old_feed_ok = False
 
                 # ── Kiểm tra file MP3 mới chưa có trong feed ──
                 if feed_path.exists():
                     try:
                         old_filenames = feed_enclosure_filenames(feed_path)
-                        eligible_filenames = feed_eligible_filenames()
-
-                        new_files = eligible_filenames - old_filenames
-                        # Cũng kiểm tra file không còn đủ điều kiện / đã bị xóa
-                        deleted_files = old_filenames - eligible_filenames
-
-                        if new_files or deleted_files:
-                            need_regen = True
-                            if new_files:
-                                print(f"[PodcastSync] 🆕 Phát hiện {len(new_files)} file MP3 mới chưa có trong feed")
-                            if deleted_files:
-                                print(f"[PodcastSync] 🗑️ Phát hiện {len(deleted_files)} file đã xóa khỏi đĩa")
+                        old_feed_ok = True
                     except Exception as parse_err:
                         print(f"[PodcastSync] ⚠️ Không thể parse feed.xml hiện tại: {parse_err}")
                         need_regen = True
+
+                    if old_feed_ok:
+                        try:
+                            eligible_filenames = feed_eligible_filenames()
+
+                            new_files = eligible_filenames - old_filenames
+                            # Cũng kiểm tra tập không còn trong danh sách feed
+                            deleted_files = old_filenames - eligible_filenames
+
+                            if new_files or deleted_files:
+                                need_regen = True
+                                if new_files:
+                                    print(f"[PodcastSync] 🆕 Phát hiện {len(new_files)} file MP3 mới chưa có trong feed")
+                                if deleted_files:
+                                    print(
+                                        f"[PodcastSync] 🗑️ {len(deleted_files)} tập không còn trong danh sách feed "
+                                        f"(đã xóa / bị lọc / vượt ngân sách R2)"
+                                    )
+                        except Exception as scan_err:
+                            print(f"[PodcastSync] ⚠️ Lỗi quét tập podcast: {scan_err}")
                 else:
                     # Chưa có feed.xml → tạo mới
                     need_regen = True
@@ -5463,22 +5473,23 @@ class TelegramBookBot:
                     if today_str != last_daily_sync_date and now.hour >= daily_hour:
                         last_daily_sync_date = today_str
 
-                    # Chỉ thông báo qua Telegram khi feed mới thực sự có thêm tập
-                    msg = build_feed_update_message(
-                        old_filenames,
-                        new_filenames,
-                        new_count=new_count,
-                        old_count=old_count,
-                    )
-                    if msg and self.default_chat_id:
-                        try:
-                            self.send_message(
-                                self.default_chat_id,
-                                msg,
-                                thread_id=self.default_topic_id,
-                            )
-                        except Exception:
-                            pass
+                    # Chỉ thông báo qua Telegram khi đọc được feed cũ hợp lệ và feed mới thực sự có thêm tập
+                    if old_feed_ok:
+                        msg = build_feed_update_message(
+                            old_filenames,
+                            new_filenames,
+                            new_count=new_count,
+                            old_count=old_count,
+                        )
+                        if msg and self.default_chat_id:
+                            try:
+                                self.send_message(
+                                    self.default_chat_id,
+                                    msg,
+                                    thread_id=self.default_topic_id,
+                                )
+                            except Exception:
+                                pass
 
                     print(f"[PodcastSync] ✅ Đã đồng bộ feed.xml ({new_count} tập)")
 

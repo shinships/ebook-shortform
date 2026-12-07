@@ -16,11 +16,12 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from ebook_translator.core import podcast_rss
+from ebook_translator.core import podcast_cloud, podcast_rss
 from ebook_translator.core.podcast_rss import (
     build_feed_update_message,
     feed_eligible_filenames,
     feed_enclosure_filenames,
+    select_feed_episodes,
 )
 
 
@@ -89,7 +90,7 @@ def test_short_filtered_mp3_on_disk_is_not_considered_new(
     monkeypatch.setattr(
         podcast_rss,
         "scan_podcast_episodes",
-        lambda *_args, **_kwargs: [{"filename": kept_name}],
+        lambda *_args, **_kwargs: [{"filename": kept_name, "file_size": 250 * 1024}],
     )
 
     eligible = feed_eligible_filenames()
@@ -301,7 +302,7 @@ def test_daily_podcast_sync_loop_skips_regen_and_notify_for_filtered_short_mp3(
         monkeypatch.setattr(
             podcast_rss,
             "scan_podcast_episodes",
-            lambda *_a, **_kw: [{"filename": kept_name}],
+            lambda *_a, **_kw: [{"filename": kept_name, "file_size": 250 * 1024}],
         )
         monkeypatch.setattr(
             podcast_rss,
@@ -346,7 +347,7 @@ def test_daily_podcast_sync_loop_daily_full_sync_does_not_notify_when_feed_uncha
         monkeypatch.setattr(
             podcast_rss,
             "scan_podcast_episodes",
-            lambda *_a, **_kw: [{"filename": kept_name}],
+            lambda *_a, **_kw: [{"filename": kept_name, "file_size": 250 * 1024}],
         )
         monkeypatch.setattr(
             podcast_rss,
@@ -400,7 +401,10 @@ def test_daily_podcast_sync_loop_notifies_only_actually_added_episodes(
         monkeypatch.setattr(
             podcast_rss,
             "scan_podcast_episodes",
-            lambda *_a, **_kw: [{"filename": new_ep}, {"filename": old_ep}],
+            lambda *_a, **_kw: [
+                {"filename": new_ep, "file_size": 250 * 1024},
+                {"filename": old_ep, "file_size": 250 * 1024},
+            ],
         )
         monkeypatch.setattr(podcast_rss, "update_podcast_feed", _fake_update_feed)
         monkeypatch.setattr(bot_mod.time, "sleep", lambda _s: setattr(bot, "running", False))
@@ -415,3 +419,241 @@ def test_daily_podcast_sync_loop_notifies_only_actually_added_episodes(
     assert old_ep not in msg
     assert "2 tập" in msg
     assert "trước: 1" in msg
+
+
+def test_daily_podcast_sync_loop_corrupted_feed_regenerates_without_notifying(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    feed_path = tmp_path / "feed.xml"
+    feed_path.write_text("<rss><channel><item></rss>", encoding="utf-8")
+    regen_calls: list[int] = []
+
+    def _fake_update_feed(*_a, **_kw) -> Path:
+        regen_calls.append(1)
+        return _write_feed_xml(
+            feed_path,
+            ["https://podcast.example.com/audio/Existing_Episode.mp3"],
+        )
+
+    with _load_bot_class() as (bot_mod, bot_cls):
+        bot = bot_cls.__new__(bot_cls)
+        bot.running = True
+        bot.settings = {"podcast_sync": {"enabled": True, "hour": 23}}
+        bot.default_chat_id = 12345
+        bot.default_topic_id = None
+
+        sent: list[str] = []
+        bot.send_message = lambda _chat, text, **_kw: sent.append(text)
+
+        class FakeDateTime(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 12, 7, 8, 30, 0)
+
+        monkeypatch.setattr(dt, "datetime", FakeDateTime)
+        monkeypatch.setattr(podcast_rss, "PODCASTS_DIR", tmp_path)
+        monkeypatch.setattr(podcast_rss, "update_podcast_feed", _fake_update_feed)
+        monkeypatch.setattr(bot_mod.time, "sleep", lambda _s: setattr(bot, "running", False))
+
+        bot.daily_podcast_sync_loop()
+
+    assert len(regen_calls) == 1
+    assert sent == []
+
+
+def test_daily_podcast_sync_loop_missing_feed_creates_without_notifying(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    feed_path = tmp_path / "feed.xml"
+    assert not feed_path.exists()
+    regen_calls: list[int] = []
+
+    def _fake_update_feed(*_a, **_kw) -> Path:
+        regen_calls.append(1)
+        return _write_feed_xml(
+            feed_path,
+            [
+                "https://podcast.example.com/audio/Ep_One.mp3",
+                "https://podcast.example.com/audio/Ep_Two.mp3",
+            ],
+        )
+
+    with _load_bot_class() as (bot_mod, bot_cls):
+        bot = bot_cls.__new__(bot_cls)
+        bot.running = True
+        bot.settings = {"podcast_sync": {"enabled": True, "hour": 23}}
+        bot.default_chat_id = 12345
+        bot.default_topic_id = None
+
+        sent: list[str] = []
+        bot.send_message = lambda _chat, text, **_kw: sent.append(text)
+
+        class FakeDateTime(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 12, 7, 8, 30, 0)
+
+        monkeypatch.setattr(dt, "datetime", FakeDateTime)
+        monkeypatch.setattr(podcast_rss, "PODCASTS_DIR", tmp_path)
+        monkeypatch.setattr(podcast_rss, "update_podcast_feed", _fake_update_feed)
+        monkeypatch.setattr(bot_mod.time, "sleep", lambda _s: setattr(bot, "running", False))
+
+        bot.daily_podcast_sync_loop()
+
+    assert len(regen_calls) == 1
+    assert feed_path.exists()
+    assert sent == []
+
+
+def test_select_feed_episodes_and_eligible_filenames_apply_r2_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ep_new = {"filename": "Newest_Episode.mp3", "file_size": 300_000}
+    ep_old = {"filename": "Pruned_Old_Episode.mp3", "file_size": 300_000}
+
+    monkeypatch.setattr(podcast_rss, "scan_podcast_episodes", lambda *_a, **_kw: [ep_new, ep_old])
+    monkeypatch.setattr(podcast_cloud, "r2_enabled", lambda: True)
+    monkeypatch.setattr(podcast_cloud, "select_within_budget", lambda eps: ([eps[0]], eps[1:]))
+
+    all_eps, feed_eps = select_feed_episodes()
+    assert all_eps == [ep_new, ep_old]
+    assert feed_eps == [ep_new]
+    assert feed_eligible_filenames() == {"Newest_Episode.mp3"}
+
+
+def test_daily_podcast_sync_loop_skips_regen_when_pruned_old_episode_on_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kept_name = "Newest_Episode.mp3"
+    pruned_name = "Pruned_Old_Episode.mp3"
+    (tmp_path / kept_name).write_bytes(b"\x00" * 300_000)
+    (tmp_path / pruned_name).write_bytes(b"\x00" * 300_000)
+    feed_path = _write_feed_xml(
+        tmp_path / "feed.xml",
+        [f"https://podcast.example.com/audio/{kept_name}"],
+    )
+
+    ep_new = {"filename": kept_name, "file_size": 300_000}
+    ep_old = {"filename": pruned_name, "file_size": 300_000}
+
+    with _load_bot_class() as (bot_mod, bot_cls):
+        bot = bot_cls.__new__(bot_cls)
+        bot.running = True
+        bot.settings = {"podcast_sync": {"enabled": True, "hour": 23}}
+        bot.default_chat_id = 12345
+        bot.default_topic_id = None
+
+        sent: list[str] = []
+        regen_calls: list[int] = []
+        bot.send_message = lambda _chat, text, **_kw: sent.append(text)
+
+        class FakeDateTime(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 12, 7, 8, 30, 0)
+
+        monkeypatch.setattr(dt, "datetime", FakeDateTime)
+        monkeypatch.setattr(podcast_rss, "PODCASTS_DIR", tmp_path)
+        monkeypatch.setattr(podcast_rss, "scan_podcast_episodes", lambda *_a, **_kw: [ep_new, ep_old])
+        monkeypatch.setattr(podcast_cloud, "r2_enabled", lambda: True)
+        monkeypatch.setattr(podcast_cloud, "select_within_budget", lambda eps: ([ep_new], [ep_old]))
+        monkeypatch.setattr(
+            podcast_rss,
+            "update_podcast_feed",
+            lambda *_a, **_kw: (regen_calls.append(1), feed_path)[1],
+        )
+        monkeypatch.setattr(bot_mod.time, "sleep", lambda _s: setattr(bot, "running", False))
+
+        bot.daily_podcast_sync_loop()
+
+    assert regen_calls == []
+    assert sent == []
+
+
+def test_update_podcast_feed_passes_all_and_budget_episodes_to_cloud_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _make_ep(name: str) -> dict:
+        p = tmp_path / name
+        p.write_bytes(b"\x00" * 250_000)
+        return {
+            "filename": name,
+            "filepath": str(p),
+            "title": name.removesuffix(".mp3"),
+            "description": "Mô tả tập",
+            "file_size": 250_000,
+            "duration_sec": 600,
+            "duration_str": "10:00",
+            "pub_date": "Mon, 07 Dec 2026 02:00:00 +0000",
+            "mtime": 1796608800.0,
+            "cover_image": None,
+        }
+
+    ep_new = _make_ep("Newest_Episode.mp3")
+    ep_old = _make_ep("Pruned_Old_Episode.mp3")
+    cloud_calls: list[tuple[list[dict], list[dict], Path]] = []
+
+    monkeypatch.setattr(podcast_rss, "PODCASTS_DIR", tmp_path)
+    monkeypatch.setattr(podcast_rss, "scan_podcast_episodes", lambda *_a, **_kw: [ep_new, ep_old])
+    monkeypatch.setattr(podcast_cloud, "r2_enabled", lambda: True)
+    monkeypatch.setattr(podcast_cloud, "select_within_budget", lambda eps: ([ep_new], [ep_old]))
+    monkeypatch.setattr(
+        podcast_cloud,
+        "cloud_sync",
+        lambda all_eps, kept_eps, out_file: cloud_calls.append((all_eps, kept_eps, out_file)),
+    )
+
+    out_path = podcast_rss.update_podcast_feed(base_url="https://podcast.example.com")
+
+    assert out_path == tmp_path / "feed.xml"
+    assert feed_enclosure_filenames(out_path) == {"Newest_Episode.mp3"}
+    assert len(cloud_calls) == 1
+    assert cloud_calls[0] == ([ep_new, ep_old], [ep_new], tmp_path / "feed.xml")
+
+
+def test_daily_podcast_sync_loop_scan_error_preserves_old_filenames(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    kept_name = "Existing_Episode.mp3"
+    feed_path = _write_feed_xml(
+        tmp_path / "feed.xml",
+        [f"https://podcast.example.com/audio/{kept_name}"],
+    )
+    regen_calls: list[int] = []
+
+    def _raise_scan_err(*_a, **_kw):
+        raise OSError("disk temporarily unavailable")
+
+    with _load_bot_class() as (bot_mod, bot_cls):
+        bot = bot_cls.__new__(bot_cls)
+        bot.running = True
+        # Đặt giờ trùng full-sync hàng ngày để kiểm tra khi regen vẫn chạy,
+        # old_filenames đã đọc trước đó không bị mất bởi lỗi quét.
+        bot.settings = {"podcast_sync": {"enabled": True, "hour": 6}}
+        bot.default_chat_id = 12345
+        bot.default_topic_id = None
+
+        sent: list[str] = []
+        bot.send_message = lambda _chat, text, **_kw: sent.append(text)
+
+        class FakeDateTime(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 12, 7, 9, 0, 0)
+
+        monkeypatch.setattr(dt, "datetime", FakeDateTime)
+        monkeypatch.setattr(podcast_rss, "PODCASTS_DIR", tmp_path)
+        monkeypatch.setattr(podcast_rss, "feed_eligible_filenames", _raise_scan_err)
+        monkeypatch.setattr(
+            podcast_rss,
+            "update_podcast_feed",
+            lambda *_a, **_kw: (regen_calls.append(1), feed_path)[1],
+        )
+        monkeypatch.setattr(bot_mod.time, "sleep", lambda _s: setattr(bot, "running", False))
+
+        bot.daily_podcast_sync_loop()
+
+    captured = capsys.readouterr()
+    assert "⚠️ Lỗi quét tập podcast" in captured.out
+    assert len(regen_calls) == 1
+    assert sent == []

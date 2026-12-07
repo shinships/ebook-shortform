@@ -756,10 +756,33 @@ def feed_enclosure_filenames(feed_path: Path) -> set[str]:
     return filenames
 
 
-def feed_eligible_filenames(podcasts_dir: Path | None = None) -> set[str]:
-    """Trả về tập tên file MP3 đủ điều kiện đưa vào feed theo `scan_podcast_episodes()`."""
-    episodes = scan_podcast_episodes() if podcasts_dir is None else scan_podcast_episodes(podcasts_dir)
-    return {ep["filename"] for ep in episodes}
+def select_feed_episodes(
+    podcasts_dir: Path | None = None,
+    output_xml: Path | None = None,
+) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Quét tập đủ điều kiện và cắt theo ngân sách R2 (nếu kênh đang phát từ R2).
+
+    Trả về `(all_episodes, feed_episodes)`.
+    """
+    from ebook_translator.core import podcast_cloud
+
+    target_dir = podcasts_dir or PODCASTS_DIR
+    all_episodes = scan_podcast_episodes(target_dir)
+    cloud_on = podcast_cloud.r2_enabled() and output_xml is None and podcasts_dir is None
+    if cloud_on:
+        feed_episodes, _ = podcast_cloud.select_within_budget(all_episodes)
+    else:
+        feed_episodes = all_episodes
+    return all_episodes, feed_episodes
+
+
+def feed_eligible_filenames(
+    podcasts_dir: Path | None = None,
+    output_xml: Path | None = None,
+) -> set[str]:
+    """Trả về tập tên file MP3 của các tập thực sự được đưa vào feed (đã tính ngân sách R2)."""
+    _, feed_episodes = select_feed_episodes(podcasts_dir=podcasts_dir, output_xml=output_xml)
+    return {ep["filename"] for ep in feed_episodes}
 
 
 def build_feed_update_message(
@@ -924,14 +947,13 @@ def update_podcast_feed(
 
     from ebook_translator.core import podcast_cloud
 
-    all_episodes = scan_podcast_episodes(target_dir)
     # Khi kênh phát từ R2, feed chỉ chứa các tập nằm trong ngân sách dung lượng R2;
     # tập cũ hơn bị gỡ khỏi R2 (vẫn còn trên Drive archive) nên cũng phải rời feed.
+    all_episodes, episodes = select_feed_episodes(
+        podcasts_dir=podcasts_dir,
+        output_xml=output_xml,
+    )
     cloud_on = podcast_cloud.r2_enabled() and output_xml is None and podcasts_dir is None
-    if cloud_on:
-        episodes, _ = podcast_cloud.select_within_budget(all_episodes)
-    else:
-        episodes = all_episodes
     xml_str = generate_podcast_rss_xml(
         episodes,
         base_url=base_url,
