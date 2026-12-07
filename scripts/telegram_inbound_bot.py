@@ -48,7 +48,11 @@ from ebook_translator.core.article import (
     translate_article,
 )
 from ebook_translator.core.llm import ANTIGRAVITY_DEFAULT_MODEL, LLMClient
-from ebook_translator.core.podcast_rss import description_line, episode_description
+from ebook_translator.core.podcast_rss import (
+    build_feed_update_message,
+    description_line,
+    episode_description,
+)
 from ebook_translator.core.tags import format_tags, generate_topic_tags
 from ebook_translator.core.sponsorblock import ALL_CATEGORIES, CATEGORY_LABELS_VI, DEFAULT_CATEGORIES
 from ebook_translator.core.youtube import (
@@ -5404,49 +5408,29 @@ class TelegramBookBot:
                 today_str = now.strftime("%Y-%m-%d")
 
                 from ebook_translator.core.podcast_rss import (
-                    scan_podcast_episodes,
-                    update_podcast_feed,
                     PODCASTS_DIR,
+                    build_feed_update_message,
+                    feed_eligible_filenames,
+                    feed_enclosure_filenames,
+                    update_podcast_feed,
                 )
-                from pathlib import Path
-                import xml.etree.ElementTree as ET
 
                 feed_path = PODCASTS_DIR / "feed.xml"
                 need_regen = False
-                new_episode_titles = []
+                old_filenames: set[str] = set()
 
                 # ── Kiểm tra file MP3 mới chưa có trong feed ──
                 if feed_path.exists():
                     try:
-                        tree = ET.parse(feed_path)
-                        existing_filenames = set()
-                        for item in tree.getroot().find("channel").findall("item"):
-                            enc = item.find("enclosure")
-                            if enc is not None:
-                                url = enc.attrib.get("url", "")
-                                # Trích xuất tên file từ URL: /audio/filename.mp3?v=...
-                                fname = url.split("/audio/")[-1].split("?")[0] if "/audio/" in url else ""
-                                if fname:
-                                    import urllib.parse
-                                    existing_filenames.add(urllib.parse.unquote(fname))
+                        old_filenames = feed_enclosure_filenames(feed_path)
+                        eligible_filenames = feed_eligible_filenames()
 
-                        # Quét file MP3 hiện có trên đĩa
-                        articles_dir = PODCASTS_DIR.parent / "articles"
-                        current_mp3s = set()
-                        for d in [PODCASTS_DIR, articles_dir]:
-                            if d.exists():
-                                for mp3 in d.glob("*.mp3"):
-                                    if mp3.stat().st_size >= 100 * 1024:
-                                        current_mp3s.add(mp3.name)
-
-                        new_files = current_mp3s - existing_filenames
-                        # Cũng kiểm tra file đã bị xóa
-                        deleted_files = existing_filenames - current_mp3s
+                        new_files = eligible_filenames - old_filenames
+                        # Cũng kiểm tra file không còn đủ điều kiện / đã bị xóa
+                        deleted_files = old_filenames - eligible_filenames
 
                         if new_files or deleted_files:
                             need_regen = True
-                            for f in list(new_files)[:5]:
-                                new_episode_titles.append(f)
                             if new_files:
                                 print(f"[PodcastSync] 🆕 Phát hiện {len(new_files)} file MP3 mới chưa có trong feed")
                             if deleted_files:
@@ -5466,36 +5450,27 @@ class TelegramBookBot:
 
                 # ── Tái tạo feed.xml ──
                 if need_regen:
-                    old_count = 0
-                    if feed_path.exists():
-                        try:
-                            old_tree = ET.parse(feed_path)
-                            old_count = len(old_tree.getroot().find("channel").findall("item"))
-                        except Exception:
-                            pass
-
+                    old_count = len(old_filenames)
                     result_path = update_podcast_feed()
 
-                    new_count = 0
                     try:
-                        new_tree = ET.parse(result_path)
-                        new_count = len(new_tree.getroot().find("channel").findall("item"))
+                        new_filenames = feed_enclosure_filenames(result_path)
                     except Exception:
-                        pass
+                        new_filenames = set()
+                    new_count = len(new_filenames)
 
                     # Cập nhật mốc đồng bộ ngày
                     if today_str != last_daily_sync_date and now.hour >= daily_hour:
                         last_daily_sync_date = today_str
 
-                    # Gửi thông báo qua Telegram nếu có file mới
-                    if new_episode_titles and self.default_chat_id:
-                        ep_list = "\n".join([f"  • {t[:50]}" for t in new_episode_titles[:5]])
-                        extra = f"\n  ... và {len(new_episode_titles) - 5} tập khác" if len(new_episode_titles) > 5 else ""
-                        msg = (
-                            f"🔄 <b>Podcast Feed đã tự động cập nhật</b>\n"
-                            f"📊 Tổng: <b>{new_count} tập</b> (trước: {old_count})\n"
-                            f"🆕 Tập mới:\n{ep_list}{extra}"
-                        )
+                    # Chỉ thông báo qua Telegram khi feed mới thực sự có thêm tập
+                    msg = build_feed_update_message(
+                        old_filenames,
+                        new_filenames,
+                        new_count=new_count,
+                        old_count=old_count,
+                    )
+                    if msg and self.default_chat_id:
                         try:
                             self.send_message(
                                 self.default_chat_id,

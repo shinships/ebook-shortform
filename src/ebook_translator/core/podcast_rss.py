@@ -15,6 +15,8 @@ import re
 import shutil
 import socket
 import subprocess
+import urllib.parse
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -728,6 +730,57 @@ def scan_podcast_episodes(podcasts_dir: Path | None = None) -> List[Dict[str, An
         episodes.append(ep_data)
 
     return episodes
+
+
+def feed_enclosure_filenames(feed_path: Path) -> set[str]:
+    """Đọc feed.xml và trích xuất tập tên file MP3 từ thuộc tính url của thẻ enclosure.
+
+    Lấy phần sau `/audio/`, bỏ query `?v=...` và giải mã percent-encoding (`unquote`).
+    Trả về `set()` nếu file chưa tồn tại; lỗi parse XML được giữ nguyên để caller xử lý.
+    """
+    path = Path(feed_path)
+    if not path.exists():
+        return set()
+    tree = ET.parse(path)
+    channel = tree.getroot().find("channel")
+    if channel is None:
+        raise ET.ParseError("RSS feed thiếu thẻ <channel>")
+    filenames: set[str] = set()
+    for item in channel.findall("item"):
+        enc = item.find("enclosure")
+        if enc is not None:
+            url = enc.attrib.get("url", "")
+            fname = url.split("/audio/")[-1].split("?")[0] if "/audio/" in url else ""
+            if fname:
+                filenames.add(urllib.parse.unquote(fname))
+    return filenames
+
+
+def feed_eligible_filenames(podcasts_dir: Path | None = None) -> set[str]:
+    """Trả về tập tên file MP3 đủ điều kiện đưa vào feed theo `scan_podcast_episodes()`."""
+    episodes = scan_podcast_episodes() if podcasts_dir is None else scan_podcast_episodes(podcasts_dir)
+    return {ep["filename"] for ep in episodes}
+
+
+def build_feed_update_message(
+    old_filenames: set[str],
+    new_filenames: set[str],
+    new_count: int | None = None,
+    old_count: int | None = None,
+) -> str | None:
+    """Dựng nội dung thông báo Telegram khi feed thật sự có thêm tập mới; trả về None nếu không có."""
+    added = sorted(new_filenames - old_filenames)
+    if not added:
+        return None
+    resolved_old_count = len(old_filenames) if old_count is None else old_count
+    resolved_new_count = len(new_filenames) if new_count is None else new_count
+    ep_list = "\n".join(f"  • {html.escape(t)}" for t in added[:5])
+    extra = f"\n  ... và {len(added) - 5} tập khác" if len(added) > 5 else ""
+    return (
+        f"🔄 <b>Podcast Feed đã tự động cập nhật</b>\n"
+        f"📊 Tổng: <b>{resolved_new_count} tập</b> (trước: {resolved_old_count})\n"
+        f"🆕 Tập mới:\n{ep_list}{extra}"
+    )
 
 
 def to_ascii_slug(text: str) -> str:
